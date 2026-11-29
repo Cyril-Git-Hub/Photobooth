@@ -15,9 +15,10 @@ from ..paths import resource_path
 
 log = logging.getLogger(__name__)
 VALID_FORMATS = {"single", "strip", "gif"}
+VALID_ORIENTATIONS = {"landscape", "portrait"}
 VALID_BACKGROUNDS = {"none", "choose", "random"}
 VALID_STYLES = {"original", "cartoon", "sketch", "watercolor", "pop_art", "manga"}
-VALID_TYPES = {"photo", "guest_wheel", "dance"}
+VALID_TYPES = {"photo", "guest_wheel", "dance", "wanted", "street_fighter"}
 IMAGE_EXTENSIONS = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".svg", ".tif", ".tiff", ".webp"}
 
 
@@ -35,6 +36,12 @@ class Challenge:
     challenge_type: str = "photo"
     accessory: AccessorySpec | None = None
     body_cutouts: frozenset[str] = frozenset()
+    orientation: str = "landscape"
+    wanted_accusations: tuple[str, ...] = ()
+    wanted_bounty_min: int = 1_000_000
+    wanted_bounty_max: int = 9_999_999_999
+    combatants: tuple[Path, ...] = ()
+    random_group: str = ""
 
 
 def load_challenges(user_file: Path, allow_gif: bool = True) -> list[Challenge]:
@@ -125,6 +132,7 @@ def load_challenges(user_file: Path, allow_gif: bool = True) -> list[Challenge]:
                         raw_challenges.append({
                             **shared,
                             "id": f"{category_id}-{index:02d}",
+                            "_groupe_aleatoire": category_id,
                             "image": image.strip(),
                         })
         else:
@@ -154,11 +162,52 @@ def load_challenges(user_file: Path, allow_gif: bool = True) -> list[Challenge]:
             title = str(item.get("titre", "")).strip()
             instruction = str(item.get("consigne", "")).strip()
             photo_format = str(item.get("format", "single")).strip().casefold()
+            orientation = str(item.get("orientation", "landscape")).strip().casefold()
             background = str(item.get("decor", "none")).strip().casefold()
             challenge_type = str(item.get("type", "photo")).strip().casefold()
             background_value = str(item.get("fond", "")).strip()
             accessory_value = item.get("accessoire", "")
             body_cutouts_value = item.get("corps_masquer", [])
+            combatants_value = str(item.get("dossier_combattants", "")).strip()
+            combatants: tuple[Path, ...] = ()
+            if combatants_value:
+                combatants_dir = Path(combatants_value)
+                if not combatants_dir.is_absolute():
+                    combatants_dir = (candidate.parent / combatants_dir).resolve()
+                if combatants_dir.is_dir():
+                    combatants = tuple(sorted(
+                        (path for path in combatants_dir.iterdir()
+                         if path.is_file() and path.suffix.casefold() in IMAGE_EXTENSIONS),
+                        key=lambda path: path.name.casefold(),
+                    ))
+                if not combatants:
+                    log.warning("Aucun combattant image trouvé pour le défi %s dans %s",
+                                challenge_id, combatants_dir)
+            wanted_raw = item.get("affiche_wanted", {})
+            wanted_accusations: tuple[str, ...] = ()
+            wanted_bounty_min, wanted_bounty_max = 1_000_000, 9_999_999_999
+            if wanted_raw:
+                if not isinstance(wanted_raw, dict):
+                    log.warning("Affiche Wanted invalide | id=%s", challenge_id)
+                    continue
+                accusations = wanted_raw.get("accusations", [])
+                if not isinstance(accusations, list):
+                    log.warning("La liste des accusations doit être une liste | id=%s", challenge_id)
+                    continue
+                wanted_accusations = tuple(
+                    text.strip() for text in accusations
+                    if isinstance(text, str) and text.strip())
+                try:
+                    wanted_bounty_min = int(wanted_raw.get("prime_min", wanted_bounty_min))
+                    wanted_bounty_max = int(wanted_raw.get("prime_max", wanted_bounty_max))
+                except (TypeError, ValueError):
+                    log.warning("Montant de prime invalide | id=%s", challenge_id)
+                    continue
+                if (not wanted_accusations or wanted_bounty_min < 1_000_000
+                        or wanted_bounty_max > 9_999_999_999
+                        or wanted_bounty_min > wanted_bounty_max):
+                    log.warning("Réglages Wanted invalides | id=%s", challenge_id)
+                    continue
             if (not isinstance(body_cutouts_value, list)
                     or any(not isinstance(part, str) or part not in BODY_CUTOUTS
                            for part in body_cutouts_value)):
@@ -167,8 +216,13 @@ def load_challenges(user_file: Path, allow_gif: bool = True) -> list[Challenge]:
                 continue
             body_cutouts = frozenset(body_cutouts_value)
             if (not challenge_id or challenge_id in seen_ids or not title or not instruction
-                    or photo_format not in VALID_FORMATS or background not in VALID_BACKGROUNDS
+                    or photo_format not in VALID_FORMATS or orientation not in VALID_ORIENTATIONS
+                    or background not in VALID_BACKGROUNDS
                     or challenge_type not in VALID_TYPES
+                    or (challenge_type == "wanted" and
+                        (photo_format != "single" or not wanted_accusations))
+                    or (challenge_type == "street_fighter" and
+                        (photo_format != "single" or not combatants))
                     or (challenge_type == "guest_wheel" and photo_format != "single")
                     or (challenge_type == "dance" and photo_format != "gif")
                     or (body_cutouts and (
@@ -326,7 +380,9 @@ def load_challenges(user_file: Path, allow_gif: bool = True) -> list[Challenge]:
             challenges.append(Challenge(
                 challenge_id, title, instruction, photo_format, background,
                 background_image, image_path, mask, style, challenge_type, accessory_spec,
-                body_cutouts))
+                body_cutouts, orientation, wanted_accusations,
+                wanted_bounty_min, wanted_bounty_max, combatants,
+                str(item.get("_groupe_aleatoire", challenge_id))))
             seen_ids.add(challenge_id)
             log.info("Défi chargé : id=%s | titre=%s | image=%s | fond=%s",
                      challenge_id, title, image_path if image_path else "aucune",

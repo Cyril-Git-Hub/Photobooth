@@ -4,6 +4,7 @@ r"""Télécharge les modèles de détourage et d'accessoires photo (une seule fo
     python tools\telecharger_modele.py multiclasse     # un modèle précis, par son nom
     python tools\telecharger_modele.py pose            # requis pour les accessoires mains
     python tools\telecharger_modele.py corps           # requis pour le masquage de parties du corps
+    python tools\telecharger_modele.py matting         # matting haute résolution des photos fixes
     python tools\telecharger_modele.py --tous          # tous les modèles disponibles
     python tools\telecharger_modele.py --force         # retélécharge même si déjà présents
 

@@ -109,20 +109,22 @@ def _footer_lines(draw: ImageDraw.ImageDraw, style: StripStyle, usable: int, ava
     return lines
 
 
-def build_strip(poses: Sequence[np.ndarray], style: StripStyle) -> np.ndarray:
+def build_strip(poses: Sequence[np.ndarray], style: StripStyle,
+                orientation: str = "landscape") -> np.ndarray:
     """Bande verticale (image BGR) à partir de poses BGR de n'importe quelle taille."""
     if not poses:
         raise ValueError("Aucune pose à assembler")
     count = len(poses)
+    cell_w, cell_h = ((600, 1067) if orientation == "portrait" else (CELL_W, CELL_H))
     has_footer = bool(style.title or style.date_text)
-    width = CELL_W + 2 * MARGIN
-    cells_bottom = MARGIN + count * CELL_H + (count - 1) * GAP
+    width = cell_w + 2 * MARGIN
+    cells_bottom = MARGIN + count * cell_h + (count - 1) * GAP
     height = cells_bottom + MARGIN + (FOOTER_H if has_footer else 0)
 
     canvas = Image.new("RGB", (width, height), style.background)
     for index, pose in enumerate(poses):
-        cell = cover_resize(pose, CELL_W, CELL_H)
-        canvas.paste(Image.fromarray(cv2.cvtColor(cell, cv2.COLOR_BGR2RGB)), (MARGIN, MARGIN + index * (CELL_H + GAP)))
+        cell = cover_resize(pose, cell_w, cell_h)
+        canvas.paste(Image.fromarray(cv2.cvtColor(cell, cv2.COLOR_BGR2RGB)), (MARGIN, MARGIN + index * (cell_h + GAP)))
 
     if has_footer:
         draw = ImageDraw.Draw(canvas)

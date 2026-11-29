@@ -34,8 +34,8 @@ def _images_in(folder: Path) -> tuple[Path, ...]:
     return tuple(sorted(files, key=lambda p: p.name.casefold()))
 
 
-def scan_backgrounds(fonds_dir: Path) -> list[Theme]:
-    """Thèmes triés par nom ; les thèmes sans image et les dossiers cachés (. ou _) sont ignorés."""
+def scan_backgrounds(fonds_dir: Path, orientation: str = "landscape") -> list[Theme]:
+    """Thèmes triés par nom. Le portrait lit uniquement chaque thème/Portrait/."""
     if not fonds_dir.is_dir():
         return []
     try:
@@ -45,8 +45,15 @@ def scan_backgrounds(fonds_dir: Path) -> list[Theme]:
     except OSError:
         log.exception("Dossier des fonds illisible : %s", fonds_dir)
         return []
-    themes = [Theme(folder.name, images) for folder in subfolders if (images := _images_in(folder))]
-    loose = _images_in(fonds_dir)
+    themes = []
+    for folder in subfolders:
+        if orientation == "portrait":
+            images = _images_in(folder / "Portrait")
+        else:
+            images = _images_in(folder)
+        if images:
+            themes.append(Theme(folder.name, images))
+    loose = _images_in(fonds_dir) if orientation != "portrait" else ()
     if loose:
         themes.append(Theme(LOOSE_THEME_NAME, loose))
     return themes
@@ -55,6 +62,17 @@ def scan_backgrounds(fonds_dir: Path) -> list[Theme]:
 def random_background(themes: list[Theme], rng: random.Random | None = None) -> Path | None:
     pool = [path for theme in themes for path in theme.images]
     return (rng or random).choice(pool) if pool else None
+
+
+def orientation_variant(path: Path, orientation: str) -> Path:
+    """Retourne la variante même nom si elle existe dans le dossier d'orientation dédié."""
+    if orientation != "portrait" or path.parent.name.casefold() == "portrait":
+        return path
+    # Accepte aussi bien theme/image.jpg que theme/Portrait/image.jpg.
+    theme_folder = path.parent.parent if path.parent.name.casefold() == "portrait" else path.parent
+    folder_name = "Portrait"
+    candidate = theme_folder / folder_name / path.name
+    return candidate if candidate.is_file() else path
 
 
 def load_image(path: Path) -> np.ndarray | None:

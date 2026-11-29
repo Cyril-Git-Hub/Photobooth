@@ -13,19 +13,20 @@ from PyQt6.QtWidgets import (
 from ...core import backgrounds
 from ..widgets.big_button import BigButton
 from .base import BaseScreen
-from ..scale import px
+from ..scale import px, touch_px
 
 log = logging.getLogger(__name__)
 
 
 
-def _icon_size() -> QSize:
-    return QSize(px(240), px(135))
+def _icon_size(orientation: str) -> QSize:
+    return QSize(px(101), px(180)) if orientation == "portrait" else QSize(px(180), px(101))
 
 
-COLUMNS = 4
 EMPTY_TEXT = ("Aucun décor trouvé.\nAjoute des images (jpg, png) dans les sous-dossiers du dossier « fonds », "
               "puis reviens sur cet écran.")
+PORTRAIT_EMPTY_TEXT = ("Aucun décor portrait trouvé.\nAjoute des images dans le sous-dossier « Portrait » de chaque décor, "
+                       "par exemple fonds/films/Portrait/.")
 
 
 class BackgroundSelectScreen(BaseScreen):
@@ -33,13 +34,38 @@ class BackgroundSelectScreen(BaseScreen):
         super().__init__(nav)
         self._themes: list[backgrounds.Theme] = []
         self._current = 0
-        self._icons: dict[tuple[str, float], QIcon] = {}   # miniatures déjà calculées
+        self._icons: dict[tuple[str, float, str], QIcon] = {}   # miniatures déjà calculées
         self._challenge_requires_background = False
         self._empty_text = EMPTY_TEXT
 
         heading = QLabel("Choisis ton décor")
         heading.setObjectName("heading")
         heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._orientation_label = QLabel("Orientation de la photo")
+        self._orientation_label.setObjectName("note")
+        self._orientation_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._orientation_buttons = {
+            "landscape": BigButton("Paysage", "notListed"),
+            "portrait": BigButton("Portrait", "secondary"),
+        }
+        orientation_row = QHBoxLayout()
+        orientation_row.addStretch(1)
+
+        self._background_label = QLabel("Choix du décor")
+        self._background_label.setObjectName("note")
+        self._background_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._background_label.setStyleSheet("font-weight: 700;")
+        self._section_divider = QFrame()
+        self._section_divider.setFrameShape(QFrame.Shape.HLine)
+        self._section_divider.setFrameShadow(QFrame.Shadow.Plain)
+        for orientation, button in self._orientation_buttons.items():
+            button.setObjectName("orientationOptionButton")
+            button.setMinimumSize(px(140), touch_px(48))
+            button.setMaximumSize(px(140), touch_px(48))
+            button.clicked.connect(lambda _checked=False, value=orientation: self._select_orientation(value))
+            orientation_row.addWidget(button)
+        orientation_row.addStretch(1)
 
         self._tabs = QHBoxLayout()
         self._tabs.setSpacing(px(16))
@@ -50,6 +76,7 @@ class BackgroundSelectScreen(BaseScreen):
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setWidget(self._grid_host)
         # défilement au doigt (glisser) sur l'écran tactile
         QScroller.grabGesture(self._scroll.viewport(), QScroller.ScrollerGestureType.LeftMouseButtonGesture)
@@ -71,6 +98,10 @@ class BackgroundSelectScreen(BaseScreen):
         layout.setContentsMargins(px(30), px(30), px(30), px(30))
         layout.setSpacing(px(16))
         layout.addWidget(heading)
+        layout.addWidget(self._orientation_label)
+        layout.addLayout(orientation_row)
+        layout.addWidget(self._section_divider)
+        layout.addWidget(self._background_label)
         layout.addLayout(self._tabs)
         layout.addWidget(self._scroll, 1)
         layout.addLayout(buttons)
@@ -80,18 +111,54 @@ class BackgroundSelectScreen(BaseScreen):
     def on_enter(self) -> None:
         self._challenge_requires_background = bool(
             self.session.challenge_id and self.session.challenge_background_required)
+        allow_orientation = self.session.photo_format == "single" and not self.session.challenge_id
+        self._orientation_label.setVisible(allow_orientation)
+        self._section_divider.setVisible(allow_orientation)
+        for button in self._orientation_buttons.values():
+            button.setVisible(allow_orientation)
+        self._set_orientation_buttons()
         self._none.setVisible(not self._challenge_requires_background)
         folder = self.nav.theme.backgrounds if self.nav.theme and self.nav.theme.backgrounds.exists() else self.config.dossier_fonds
-        self._themes = backgrounds.scan_backgrounds(folder)   # relu à chaque passage
+        self._themes = backgrounds.scan_backgrounds(folder, self.session.photo_orientation)   # relu à chaque passage
         if not self._themes and folder != self.config.dossier_fonds:
-            self._themes = backgrounds.scan_backgrounds(self.config.dossier_fonds)
-        self._empty_text = (
-            "Ce défi nécessite un décor. Ajoute une image dans le dossier « fonds », puis reviens sur cet écran."
-            if self._challenge_requires_background else EMPTY_TEXT)
+            self._themes = backgrounds.scan_backgrounds(self.config.dossier_fonds, self.session.photo_orientation)
+        if self.session.photo_orientation == "portrait" and self._challenge_requires_background:
+            self._empty_text = "Ce défi nécessite un décor portrait. Ajoute une image dans le sous-dossier « Portrait » du décor."
+        elif self.session.photo_orientation == "portrait":
+            self._empty_text = PORTRAIT_EMPTY_TEXT
+        else:
+            self._empty_text = (
+                "Ce défi nécessite un décor. Ajoute une image dans le dossier « fonds », puis reviens sur cet écran."
+                if self._challenge_requires_background else EMPTY_TEXT)
         if self._current >= len(self._themes):
             self._current = 0
         self._build_tabs()
         self._build_grid()
+
+    def _select_orientation(self, orientation: str) -> None:
+        if self.session.challenge_id or self.session.photo_format != "single":
+            return
+        if orientation == self.session.photo_orientation:
+            return
+        current_theme = self._themes[self._current].name if self._themes and self._current < len(self._themes) else ""
+        self.session.photo_orientation = orientation
+        self._set_orientation_buttons()
+        folder = self.nav.theme.backgrounds if self.nav.theme and self.nav.theme.backgrounds.exists() else self.config.dossier_fonds
+        self._themes = backgrounds.scan_backgrounds(folder, orientation)
+        if not self._themes and folder != self.config.dossier_fonds:
+            self._themes = backgrounds.scan_backgrounds(self.config.dossier_fonds, orientation)
+        self._empty_text = PORTRAIT_EMPTY_TEXT if orientation == "portrait" else EMPTY_TEXT
+        self._current = next((index for index, theme in enumerate(self._themes)
+                              if theme.name == current_theme), 0)
+        self.session.background_path = None
+        self._build_tabs()
+        self._build_grid()
+
+    def _set_orientation_buttons(self) -> None:
+        for orientation, button in self._orientation_buttons.items():
+            button.setProperty("variant", "notListed" if self.session.photo_orientation == orientation else "secondary")
+            button.style().unpolish(button)
+            button.style().polish(button)
 
     @staticmethod
     def _clear(layout) -> None:
@@ -124,6 +191,13 @@ class BackgroundSelectScreen(BaseScreen):
             empty.setWordWrap(True)
             self._grid.addWidget(empty, 0, 0)
             return
+        icon_size = _icon_size(self.session.photo_orientation)
+        tile_width = icon_size.width() + px(20)
+        spacing = self._grid.horizontalSpacing()
+        available_width = self._scroll.viewport().width() or self.width()
+        margins = self._grid.contentsMargins()
+        available_width -= margins.left() + margins.right()
+        columns = max(1, (available_width + spacing) // (tile_width + spacing))
         column = row = 0
         for path in self._themes[self._current].images:
             icon = self._icon_for(path)
@@ -131,20 +205,18 @@ class BackgroundSelectScreen(BaseScreen):
                 continue
             tile = QToolButton()
             tile.setIcon(icon)
-            icon_size = _icon_size()
             tile.setIconSize(icon_size)
-            tile.setText(path.stem)
-            tile.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            tile.setMinimumSize(icon_size.width() + px(30), icon_size.height() + px(70))
+            tile.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            tile.setMinimumSize(icon_size.width() + px(20), icon_size.height() + px(20))
             tile.clicked.connect(lambda _checked=False, p=path: self._choose(p))
             self._grid.addWidget(tile, row, column)
             column += 1
-            if column == COLUMNS:
+            if column == columns:
                 column, row = 0, row + 1
 
     def _icon_for(self, path: Path) -> QIcon | None:
         try:
-            key = (str(path), path.stat().st_mtime)
+            key = (str(path), path.stat().st_mtime, self.session.photo_orientation)
         except OSError:
             return None
         icon = self._icons.get(key)
@@ -153,7 +225,7 @@ class BackgroundSelectScreen(BaseScreen):
             reader.setAutoTransform(True)
             size = reader.size()
             if size.isValid():   # décodage directement à la taille de la miniature : bien plus rapide
-                reader.setScaledSize(size.scaled(_icon_size(), Qt.AspectRatioMode.KeepAspectRatio))
+                reader.setScaledSize(size.scaled(_icon_size(self.session.photo_orientation), Qt.AspectRatioMode.KeepAspectRatio))
             image = reader.read()
             if image.isNull():
                 log.warning("Miniature impossible, image ignorée : %s", path)

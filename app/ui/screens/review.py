@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ...core import photo_styles, stickers, storage
+from ...core.before_after import pair_photo_path
 from ...core.qt_image import bgr_to_qimage
 from ...core.stickers import StickerAsset
 from ..scale import px
@@ -194,8 +195,9 @@ class ReviewScreen(BaseScreen):
         path = self.session.photos[-1]
         is_gif = path.suffix.lower() == ".gif"
         self._cancel.setVisible(is_gif)
-        self._gallery_panel.setVisible(not is_gif)
-        self._person_only.setVisible(not is_gif)
+        is_before_after = bool(self.session.before_after_stage)
+        self._gallery_panel.setVisible(not is_gif and not is_before_after)
+        self._person_only.setVisible(not is_gif and not is_before_after)
         if is_gif:
             self._title.setText("Ton GIF animé")
             self._note.setText("Vérifie l'animation, puis valide ou recommence.")
@@ -209,9 +211,13 @@ class ReviewScreen(BaseScreen):
                 self._preview.set_message("Impossible d'afficher le GIF.")
             return
 
-        self._title.setText("Choisis ton style")
-        self._note.setText("Touche un aperçu pour le voir en grand. Fais glisser les autocollants pour les placer.")
-        self._sticker_panel.setVisible(bool(self._sticker_assets))
+        self._title.setText("Photo Avant" if self.session.before_after_stage == "before" else
+                            "Photo Après" if is_before_after else "Choisis ton style")
+        self._note.setText(
+            "Valide cette photo pour l'enregistrer dans le dossier Avant/Après."
+            if is_before_after else
+            "Touche un aperçu pour le voir en grand. Fais glisser les autocollants pour les placer.")
+        self._sticker_panel.setVisible(bool(self._sticker_assets) and not is_before_after)
         image = QImage(str(path))
         if image.isNull():
             log.error("Photo illisible : %s", path)
@@ -357,6 +363,30 @@ class ReviewScreen(BaseScreen):
             self.nav.go_next()
             return
         path = self.session.photos[-1]
+        if self.session.before_after_stage:
+            stage = self.session.before_after_stage
+            destination = pair_photo_path(
+                self.config,
+                self.session.guest_pseudo.strip() or self.session.display_name,
+                self.session.event_started_at,
+                stage,
+            )
+            try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                path.replace(destination)
+            except OSError as exc:
+                log.exception("Enregistrement de la photo Avant/Après impossible")
+                QMessageBox.warning(self, "Photo Avant/Après", f"Impossible d'enregistrer la photo :\n{exc}")
+                return
+            self.session.photos.pop()
+            self.session.poses = []
+            self.session.photo_source_frame = None
+            self.session.photo_style = "original"
+            self.session.photo_style_person_only = False
+            self.session.before_after_stage = ""
+            self.nav.sounds.play("success")
+            self.nav.go_to("format_select")
+            return
         if path.suffix.lower() == ".gif":
             self.nav.sounds.play("success")
             self.nav.go_next()
@@ -369,22 +399,23 @@ class ReviewScreen(BaseScreen):
                 self._note.setText("Préparation de la photo finale…")
                 QApplication.processEvents()
                 original = storage.load_photo(path)
+                base = original
                 started = time.perf_counter()
-                result = original
+                result = base
                 if style != "original":
-                    styled = photo_styles.apply_style(original, style)
+                    styled = photo_styles.apply_style(base, style)
                     if self._person_only.isChecked():
-                        mask = self._subject_mask(original)
+                        mask = self._subject_mask(base)
                         if mask is None:
                             return
-                        styled = photo_styles.apply_to_subject(original, styled, mask)
+                        styled = photo_styles.apply_to_subject(base, styled, mask)
                     result = styled
                 if self._preview.placements:
                     result = stickers.apply_stickers(result, self._preview.placements)
                 storage.replace_photo(path, result)
                 log.info("Rendu photo %s et %d autocollant(s) : %.0f ms à %dx%d", style,
                          len(self._preview.placements), (time.perf_counter() - started) * 1000,
-                         original.shape[1], original.shape[0])
+                         base.shape[1], base.shape[0])
             except Exception as exc:
                 log.exception("Rendu final du style impossible")
                 QMessageBox.warning(self, "Style photo", f"Le style n'a pas pu être appliqué :\n{exc}")
