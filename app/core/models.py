@@ -51,5 +51,9 @@ AUXILIARY_MODELS: dict[str, DownloadSpec] = {
         "human_parsing_segformer_b0.onnx",
         "https://huggingface.co/Xenova/segformer_b0_clothes/resolve/main/onnx/model_quantized.onnx",
         "segmentation des vêtements et parties du corps"),
+    "matting": DownloadSpec(
+        "rvm_mobilenetv3_fp32.onnx",
+        "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx",
+        "matting haute résolution du corps entier pour les photos fixes"),
 }
 DOWNLOAD_MODELS = {**MODELS, **AUXILIARY_MODELS}

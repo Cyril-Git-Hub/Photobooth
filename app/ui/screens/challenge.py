@@ -58,6 +58,8 @@ class ChallengeScreen(BaseScreen):
         self._challenges: list[challenges.Challenge] = []
         self._current: challenges.Challenge | None = None
         self._previous_id = ""
+        self._previous_group = ""
+        self._previous_opponent = None
         self._wheel_guests: list[Guest] = []
         self._wheel_error = ""
         self._winner: Guest | None = None
@@ -204,8 +206,14 @@ class ChallengeScreen(BaseScreen):
     def _choose_another(self) -> None:
         if not self._challenges:
             return
-        choices = [challenge for challenge in self._challenges if challenge.id != self._previous_id]
-        selected = random.choice(choices or self._challenges)
+        groups: dict[str, list[challenges.Challenge]] = {}
+        for challenge in self._challenges:
+            groups.setdefault(challenge.random_group or challenge.id, []).append(challenge)
+        group_ids = list(groups)
+        if len(group_ids) > 1 and self._previous_group in groups:
+            group_ids.remove(self._previous_group)
+        selected_group = random.choice(group_ids)
+        selected = random.choice(groups[selected_group])
         log.info("Défi choisi : id=%s | image=%s", selected.id,
                  selected.image if selected.image else "aucune")
         self._show_challenge(selected)
@@ -215,6 +223,7 @@ class ChallengeScreen(BaseScreen):
                          if self.session.challenge_id == challenge.id else "")
         self._current = challenge
         self._previous_id = challenge.id
+        self._previous_group = challenge.random_group or challenge.id
         self._wheel.stop()
         self._winner = None
         self._title.setText(challenge.title)
@@ -408,9 +417,33 @@ class ChallengeScreen(BaseScreen):
         if challenge.challenge_type == "guest_wheel" and self._winner is None:
             return
         self.session.challenge_id = challenge.id
+        self.session.before_after_stage = ""
         self.session.challenge_title = challenge.title
         self.session.challenge_guest_name = self._winner.pseudo if self._winner else ""
         self.session.challenge_type = challenge.challenge_type
+        opponents = list(challenge.combatants)
+        opponent = None
+        if opponents:
+            # Le sac est conservé dans la session, même si l'écran défi est recréé.
+            # Chaque héros sort une fois avant le prochain tour mélangé.
+            bag = self.session.challenge_opponent_bags.get(challenge.id, [])
+            if not bag or any(path not in opponents for path in bag):
+                bag = opponents.copy()
+                previous = self.session.challenge_opponent_path
+                if len(bag) > 1 and previous in bag:
+                    bag.remove(previous)
+                random.shuffle(bag)
+            opponent = bag.pop(0)
+            self.session.challenge_opponent_bags[challenge.id] = bag
+        self._previous_opponent = opponent
+        self.session.challenge_opponent_path = opponent
+        self.session.challenge_opponent_name = opponent.stem if opponent else ""
+        self.session.wanted_accusation = (
+            random.choice(challenge.wanted_accusations) if challenge.wanted_accusations else "")
+        self.session.wanted_bounty = (
+            random.randint(challenge.wanted_bounty_min, challenge.wanted_bounty_max)
+            if challenge.wanted_accusations else 0)
+        self.session.photo_orientation = challenge.orientation
         if challenge.challenge_type == "dance":
             self.session.challenge_accessory = None
             self.session.challenge_body_cutouts = frozenset()
@@ -431,6 +464,11 @@ class ChallengeScreen(BaseScreen):
             return
         self.session.dance_pose_ids = []
         self.session.challenge_instruction = challenge.instruction
+        if self.session.wanted_accusation:
+            self.session.challenge_instruction += f"\nAccusation : {self.session.wanted_accusation}"
+        if self.session.challenge_opponent_name:
+            self.session.challenge_instruction += (
+                f"\nAdversaire : {self.session.challenge_opponent_name}")
         if self.session.challenge_guest_name:
             self.session.challenge_instruction += (
                 f"\nPersonne à retrouver : {self.session.challenge_guest_name}")
@@ -455,7 +493,8 @@ class ChallengeScreen(BaseScreen):
         self.session.clear_virtual_masks()
 
         if challenge.background_image is not None:
-            self.session.background_path = challenge.background_image
+            self.session.background_path = backgrounds.orientation_variant(
+                challenge.background_image, self.session.photo_orientation)
         elif challenge.background == "random":
             self.session.background_path = backgrounds.random_background(self._available_backgrounds())
         elif challenge.background == "choose" and (
@@ -477,9 +516,9 @@ class ChallengeScreen(BaseScreen):
         folder = (self.nav.theme.backgrounds
                   if self.nav.theme and self.nav.theme.backgrounds.exists()
                   else self.config.dossier_fonds)
-        themes = backgrounds.scan_backgrounds(folder)
+        themes = backgrounds.scan_backgrounds(folder, self.session.photo_orientation)
         if not themes and folder != self.config.dossier_fonds:
-            themes = backgrounds.scan_backgrounds(self.config.dossier_fonds)
+            themes = backgrounds.scan_backgrounds(self.config.dossier_fonds, self.session.photo_orientation)
         return themes
 
     def _show_dance_sequence(self, pose_ids: list[int]) -> None:
