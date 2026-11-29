@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import hashlib
+import json
 import shutil
 import sqlite3
 import threading
@@ -64,6 +66,36 @@ def list_recordings(config: Config, event_id: str) -> list[Path]:
     return sorted(folder.glob("*.mp4"), key=lambda path: path.stat().st_mtime)
 
 
+def guest_key(name: str) -> str:
+    """Stable, non-reversible identifier for a guest's guestbook recording."""
+    normalized = " ".join(name.casefold().split()) or "invite-anonyme"
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def recording_for_guest(config: Config, event_id: str, name: str) -> Path | None:
+    key = guest_key(name)
+    for video in list_recordings(config, event_id):
+        try:
+            data = json.loads(video.with_suffix(".json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if data.get("guest_key") == key:
+            return video
+    return None
+
+
+def save_recording_owner(video: Path, name: str) -> None:
+    sidecar = video.with_suffix(".json")
+    temporary = sidecar.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps({"guest_key": guest_key(name)}, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(sidecar)
+
+
+def delete_recording(video: Path) -> None:
+    video.unlink(missing_ok=True)
+    video.with_suffix(".json").unlink(missing_ok=True)
+
+
 def delete_recordings(config: Config, event_id: str) -> int:
     """Supprime les vidéos et fichiers temporaires appartenant à la soirée choisie."""
     folder = event_folder(config, event_id)
@@ -71,7 +103,7 @@ def delete_recordings(config: Config, event_id: str) -> int:
         return 0
     removed = 0
     for path in folder.iterdir():
-        if path.is_file() and path.suffix.casefold() in {".mp4", ".avi", ".wav", ".tmp"}:
+        if path.is_file() and path.suffix.casefold() in {".mp4", ".avi", ".wav", ".tmp", ".json"}:
             path.unlink()
             removed += 1
     pending = folder / "_en_attente"
