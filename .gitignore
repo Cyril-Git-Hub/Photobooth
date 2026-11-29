@@ -39,3 +39,4 @@ models/*.tflite
 
 # Cache local de PowerShell (créé automatiquement par Windows)
 /Microsoft/Windows/PowerShell/ModuleAnalysisCache
+invites.ods
