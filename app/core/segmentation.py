@@ -17,17 +17,21 @@ import cv2
 import numpy as np
 
 from ..config import Config
-from .models import MODELS
+from .models import AUXILIARY_MODELS, MODELS
 
 log = logging.getLogger(__name__)
 
 REFINE_LOW, REFINE_HIGH = 0.35, 0.65   # le masque est « durci » entre ces deux seuils
 MIN_PERSON_AREA = 0.015     # une zone « personne » plus petite que 1,5 % de l'image est un parasite
+MIN_ATTACHED_PART_AREA = 0.0002  # conserve les mains et membres fins segmentés en îlot près du corps
+COARSE_BRIDGE_KERNEL = np.ones((3, 3), np.uint8)  # raccorde une coupure d'un pixel sans fermer les aisselles
 MAX_HOLE_AREA = 0.12        # un trou entouré par la personne, jusqu'à 12 % de l'image...
 HOLE_MIN_CONFIDENCE = 0.15  # ...est comblé s'il est incertain (vêtement proche du fond), pas s'il est sûr (jour entre bras et corps)
 GUIDE_EPS = 1e-3            # plus petit = contours collés de plus près à ceux de l'image
+SMALL_SUBJECT_AREA = 0.12   # en dessous, le sujet est probablement loin de la caméra
 
 _HAS_GUIDED_FILTER = hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter")
+RVM_MODEL_FILENAME = AUXILIARY_MODELS["matting"].filename
 
 MSG_MODEL_MISSING = ("Modèle de détourage introuvable :\n{path}\n"
                      "Lance « python tools\\telecharger_modele.py » (une seule fois, avec internet), "
@@ -55,14 +59,34 @@ def clean_coarse(coarse: np.ndarray) -> np.ndarray:
     """
     height, width = coarse.shape
     area = height * width
-    count, labels, stats, _ = cv2.connectedComponentsWithStats((coarse > 0.5).astype(np.uint8), connectivity=8)
+    binary = (coarse > 0.5).astype(np.uint8)
+    # À cette résolution, un pixel de confiance faible peut couper la main
+    # du poignet. Refermer cette fente avant le nettoyage, puis réinjecter les
+    # pixels de liaison à confiance intermédiaire dans le masque.
+    closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, COARSE_BRIDGE_KERNEL)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
     keep_lut = np.zeros(count, np.uint8)
     if count > 1:
         areas = stats[1:, cv2.CC_STAT_AREA]
         keep_lut[1:] = areas >= MIN_PERSON_AREA * area
-        keep_lut[1 + int(np.argmax(areas))] = 1
+        main_label = 1 + int(np.argmax(areas))
+        keep_lut[main_label] = 1
+        # Une pose accroupie peut couper une jambe du torse dans le masque basse
+        # résolution. Garde les morceaux assez grands qui restent proches du corps,
+        # tout en continuant à éliminer les petits parasites éloignés.
+        # À la résolution 256x144, une main peut ne représenter qu'une dizaine de pixels
+        # et être séparée du bras par quelques pixels incertains. Le seuil d'aire doit
+        # rester très bas et la zone de rattachement assez large pour ne pas l'effacer.
+        near_main = cv2.dilate((labels == main_label).astype(np.uint8), np.ones((23, 23), np.uint8)) > 0
+        for label in range(1, count):
+            if stats[label, cv2.CC_STAT_AREA] >= MIN_ATTACHED_PART_AREA * area:
+                if np.any(near_main & (labels == label)):
+                    keep_lut[label] = 1
     keep = keep_lut[labels]
-    out = coarse * cv2.dilate(keep, np.ones((3, 3), np.uint8), iterations=2)
+    kept = cv2.dilate(keep, np.ones((3, 3), np.uint8), iterations=2)
+    out = coarse * kept
+    bridge = (closed > 0) & (binary == 0) & (kept > 0)
+    out[bridge] = np.maximum(out[bridge], 0.65)
 
     hole_count, hole_labels, hole_stats, _ = cv2.connectedComponentsWithStats(
         (1 - keep).astype(np.uint8), connectivity=4)
@@ -83,16 +107,22 @@ def refine_coarse_mask(frame_bgr: np.ndarray, coarse: np.ndarray, guided: bool =
     `guided=False` reproduit l'ancienne méthode (agrandissement simple), pour comparer.
     """
     height, width = frame_bgr.shape[:2]
+    # Le modèle produit des confiances plus faibles pour un sujet qui n'occupe que
+    # quelques pixels de son entrée. Garder les seuils habituels sur un sujet proche
+    # transforme alors les bords et les vêtements en trous. On assouplit la courbe
+    # uniquement dans ce cas, en conservant le masque brut pour décider.
+    small_subject = float(np.mean(coarse > 0.5)) < SMALL_SUBJECT_AREA
+    low, high = (0.22, 0.58) if small_subject else (REFINE_LOW, REFINE_HIGH)
     if not guided:
         upscaled = cv2.resize(coarse, (width, height), interpolation=cv2.INTER_LINEAR)
-        return cv2.GaussianBlur(refine_mask(np.clip(upscaled, 0.0, 1.0), 0.3, 0.7), (5, 5), 0)
+        return cv2.GaussianBlur(refine_mask(np.clip(upscaled, 0.0, 1.0), low, high), (5, 5), 0)
     upscaled = cv2.resize(clean_coarse(coarse), (width, height), interpolation=cv2.INTER_LINEAR)
     if _HAS_GUIDED_FILTER:
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
         radius = max(3, round(width / 160))
         upscaled = cv2.ximgproc.guidedFilter(gray, upscaled, radius, GUIDE_EPS)
-        return refine_mask(np.clip(upscaled, 0.0, 1.0))
-    return cv2.GaussianBlur(refine_mask(np.clip(upscaled, 0.0, 1.0)), (5, 5), 0)   # repli : opencv sans « contrib »
+        return refine_mask(np.clip(upscaled, 0.0, 1.0), low, high)
+    return cv2.GaussianBlur(refine_mask(np.clip(upscaled, 0.0, 1.0), low, high), (5, 5), 0)   # repli : opencv sans « contrib »
 
 
 class Segmenter(ABC):
@@ -173,6 +203,56 @@ class AiSegmenter(Segmenter):
     def close(self) -> None:
         with self._lock:
             self._segmenter.close()
+
+
+class RvmMattingSegmenter:
+    """Matting haute résolution d'une personne sur une image fixe (RVM/ONNX)."""
+
+    def __init__(self, model_path: Path, downsample_ratio: float = 0.4) -> None:
+        if not model_path.is_file():
+            raise SegmentationError(f"Modèle RVM introuvable : {model_path}")
+        try:
+            import onnxruntime as ort
+
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 4
+            options.inter_op_num_threads = 1
+            self._session = ort.InferenceSession(
+                str(model_path), sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
+        except Exception as exc:
+            raise SegmentationError(f"Impossible de charger le modèle RVM : {exc}") from exc
+        self._downsample_ratio = np.array([downsample_ratio], dtype=np.float32)
+        self._lock = threading.Lock()
+        log.info("Matting RVM prêt (%s, ratio %.2f)",
+                 model_path.name, downsample_ratio)
+
+    def segment(self, frame_bgr: np.ndarray) -> np.ndarray:
+        height, width = frame_bgr.shape[:2]
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        source = np.ascontiguousarray(
+            rgb.transpose(2, 0, 1)[None].astype(np.float32) / 255.0)
+        recurrent = [np.zeros((1, 1, 1, 1), dtype=np.float32) for _ in range(4)]
+        inputs = {
+            "src": source,
+            "r1i": recurrent[0], "r2i": recurrent[1],
+            "r3i": recurrent[2], "r4i": recurrent[3],
+            "downsample_ratio": self._downsample_ratio,
+        }
+        try:
+            with self._lock:
+                outputs = self._session.run(["pha"], inputs)
+        except Exception as exc:
+            raise SegmentationError(f"Échec du matting RVM : {exc}") from exc
+        alpha = np.asarray(outputs[0][0, 0], dtype=np.float32)
+        if alpha.shape != (height, width):
+            alpha = cv2.resize(alpha, (width, height), interpolation=cv2.INTER_LINEAR)
+        return np.clip(alpha, 0.0, 1.0)
+
+    def close(self) -> None:
+        with self._lock:
+            self._session = None
 
 
 # ---------------------------------------------------------------- fond vert

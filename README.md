@@ -27,6 +27,7 @@ Commandes disponibles (avec `python main.py` en développement, ou `photobooth-o
 python tools\telecharger_modele.py                (paysage + carre, petits fichiers)
 python tools\telecharger_modele.py multiclasse    (optionnel : plus précis sur les vêtements, plus lent)
 python tools\telecharger_modele.py pose main      (requis pour les accessoires sur les mains)
+python tools\telecharger_modele.py matting        (post-traitement haute résolution des photos fixes)
 ```
 
 Les fichiers sont placés dans `models/`. Le modèle utilisé se règle dans `config.ini` : `ia_modele = paysage` (défaut), `carre` ou `multiclasse`.
@@ -59,7 +60,7 @@ Le thème classique reprend les couleurs actuelles. Les anciennes ressources `fo
 et `cadres/` à la racine restent utilisées si les dossiers du thème ne contiennent aucune image.
 
 Les autocollants d’un thème se placent dans `themes/<nom>/autocollants/`. Si ce dossier contient au moins un fichier valide, l’application n’affiche que ces autocollants ; sinon, elle reprend les autocollants intégrés et ceux de `autocollants/` à la racine.
-Les masques d'un theme se placent au format PNG transparent dans `themes/<nom>/masques/`. Prefixes reconnus : `cheveux_`, `dessusTete_`, `front_`, `yeux_`, `nez_`, `moustache_`, `bouche_`, `menton_`, `joues_` et `oreille_`. Joues et oreilles sont dupliquees en miroir. Si le dossier contient un masque valide, seuls ceux du theme sont proposes ; sinon, les masques integres et ceux de `masques/` a la racine sont utilises.
+Les masques d'un theme se placent au format PNG transparent dans `themes/<nom>/masques/`. Prefixes reconnus : `cheveux_`, `dessusTete_`, `front_`, `yeux_`, `nez_`, `moustache_`, `bouche_`, `menton_`, `joues_`, `oreille_`, `epaule_gauche_` et `epaule_droite_`. Joues et oreilles sont dupliquees en miroir ; les masques d'epaule se nomment separement selon le cote. Leur centre est estime juste sous le visage (a 108 % de sa hauteur depuis le haut de sa boite) et decale lateralement ; cet ancrage reste approximatif car il n'utilise pas de detection des epaules. Si le dossier contient un masque valide, seuls ceux du theme sont proposes ; sinon, les masques integres et ceux de `masques/` a la racine sont utilises.
 Pour créer un thème, copie `themes/classique/`, renomme le dossier, modifie son `theme.ini`, puis sélectionne son nom dans `config.ini`.
 Les modifications sont prises en compte au démarrage ou avec **Recharger la configuration** dans le mode administrateur.
 
@@ -126,7 +127,7 @@ Pour faire apparaître le décor à la place de certaines parties du corps, ajou
 
 ## Cadres photo
 
-Dépose des images PNG ou WebP avec transparence dans `cadres/`. Le bouton « Photo avec cadre » ouvre la caméra sans décor ; l'invité peut choisir un cadre et voir le rendu en direct avant la prise. Une image au même format que la photo (16:9 par défaut) remplit le mieux l'aperçu.
+Dépose des images PNG ou WebP avec transparence dans `cadres/`. Le bouton « Photo avec cadre » ouvre la caméra sans décor ; l'invité peut choisir un cadre et voir le rendu en direct avant la prise. Une image au même format que la photo (16:9) remplit le mieux l'aperçu.
 
 ## config.ini se complète tout seul
 
@@ -168,6 +169,10 @@ Le mode administrateur affiche l'état des envois et permet de renvoyer ceux en 
 ## Mode photomaton
 
 L'invité choisit « Une seule photo » ou « Photomaton » : `nb_poses` photos (4 par défaut) prises à la suite, avec un décompte avant chacune (`duree_decompte` pour la première, `decompte_entre_poses` ensuite), puis assemblées en une bande verticale avec un titre et la date (section `[photomaton]` de `config.ini` : titre, couleurs). La bande est enregistrée dans `photos/soiree_DATE/` ou `photos/hors-soiree_DATE/` selon qu'une soir&eacute;e est active ; les poses individuelles sont dans le sous-dossier `poses/`.
+
+## Orientation des photos
+
+La **Photo unique** propose le paysage par défaut ou le portrait (recadrage central 9:16) sur l'écran de choix du décor. En paysage, la galerie reste inchangée et lit les images directement dans les dossiers de décors. En portrait, elle lit uniquement les images du sous-dossier `Portrait` de chaque décor, par exemple `themes/Lola18/fonds/animes japonaise/Portrait/`. Les défis restent en paysage par défaut ; ajoute `"orientation": "portrait"` à un défi dans `defis.json` pour le forcer en portrait. Le photomaton et les GIF classiques restent en paysage.
 
 ## Styles photo
 

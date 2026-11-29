@@ -17,6 +17,7 @@ class Session:
     guest_from_list: bool = False
     email: str = ""
     photo_format: str = "single"        # "single" (photo), "strip" (photomaton), "gif"
+    photo_orientation: str = "landscape" # landscape (default) or portrait
     gif_capture_mode: str = "spaced"     # "spaced" ou "burst"
     gif_effect: str = "loop"             # loop, boomerang, fast ou slow
     gif_hold_last: bool = False
@@ -36,6 +37,12 @@ class Session:
     challenge_reference_png: bytes | None = None
     challenge_guest_name: str = ""
     challenge_type: str = "photo"
+    challenge_opponent_name: str = ""
+    challenge_opponent_path: Path | None = None
+    challenge_opponent_bags: dict[str, list[Path]] = field(default_factory=dict)
+    wanted_accusation: str = ""
+    wanted_bounty: int = 0
+    before_after_stage: str = ""
     dance_pose_ids: list[int] = field(default_factory=list)
     event_id: str = ""
     event_started_at: float = 0.0
