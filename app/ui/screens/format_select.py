@@ -4,6 +4,7 @@ from __future__ import annotations
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
+from ...core.before_after import pair_photo_path
 from ..widgets.big_button import BigButton
 from .base import BaseScreen
 from ..scale import px, touch_px
@@ -42,6 +43,11 @@ class FormatSelectScreen(BaseScreen):
         self._guestbook.setMinimumSize(px(330), touch_px(84))
         self._guestbook.setMaximumWidth(px(450))
         self._guestbook.clicked.connect(self._choose_guestbook)
+        self._before_after = BigButton("Photo Avant", "surprise")
+        self._before_after.setObjectName("formatOptionButton")
+        self._before_after.setMinimumSize(px(330), touch_px(84))
+        self._before_after.setMaximumWidth(px(450))
+        self._before_after.clicked.connect(self._choose_before_after)
 
         self._email_note = QLabel("")
         self._email_note.setObjectName("summary")
@@ -64,6 +70,11 @@ class FormatSelectScreen(BaseScreen):
         guestbook_row.addWidget(self._guestbook)
         guestbook_row.addStretch(1)
         self._choices.addLayout(guestbook_row)
+        before_after_row = QHBoxLayout()
+        before_after_row.addStretch(1)
+        before_after_row.addWidget(self._before_after)
+        before_after_row.addStretch(1)
+        self._choices.addLayout(before_after_row)
         self._arrange_choices()
         footer = QHBoxLayout()
         footer.addStretch(1)
@@ -94,6 +105,22 @@ class FormatSelectScreen(BaseScreen):
         self._guestbook.setVisible(
             self.config.livre_or_actif and self.nav.events.active_event() is not None
         )
+        active_event = self.nav.events.active_event()
+        guest_pseudo = (self.session.guest_pseudo.strip() or self.session.display_name.strip())
+        self._before_after.setVisible(bool(guest_pseudo) and active_event is not None)
+        before_path = (pair_photo_path(self.config, guest_pseudo, active_event.started_at, "before")
+                       if active_event is not None else None)
+        after_path = (pair_photo_path(self.config, guest_pseudo, active_event.started_at, "after")
+                      if active_event is not None else None)
+        if before_path is not None and after_path is not None and before_path.exists() and after_path.exists():
+            self._before_after.setText("Photos Avant / Après terminées")
+            self._before_after.setEnabled(False)
+        elif before_path is not None and before_path.exists():
+            self._before_after.setText("Faire la photo Après")
+            self._before_after.setEnabled(True)
+        else:
+            self._before_after.setText("Faire la photo Avant")
+            self._before_after.setEnabled(True)
         self._arrange_choices()
 
     def _make_choice_row(self) -> QWidget:
@@ -128,7 +155,9 @@ class FormatSelectScreen(BaseScreen):
         self._fill_choice_row(self._bottom_row, visible[2:])
 
     def _choose(self, photo_format: str) -> None:
+        self.session.before_after_stage = ""
         self.session.photo_format = photo_format
+        self.session.photo_orientation = "landscape"
         self.session.background_path = None
         self.session.frame_mode = False
         self.session.frame_path = None
@@ -137,7 +166,9 @@ class FormatSelectScreen(BaseScreen):
         self.nav.go_to("background_select")
 
     def _choose_gif(self) -> None:
+        self.session.before_after_stage = ""
         self.session.photo_format = "gif"
+        self.session.photo_orientation = "landscape"
         self.session.background_path = None
         self.session.frame_mode = False
         self.session.frame_path = None
@@ -153,8 +184,30 @@ class FormatSelectScreen(BaseScreen):
             self._guestbook.hide()
             return
         self.session.event_id = event.id
+        self.session.before_after_stage = ""
         self._clear_challenge()
         self.nav.go_to("guestbook")
+
+    def _choose_before_after(self) -> None:
+        guest_pseudo = (self.session.guest_pseudo.strip() or self.session.display_name.strip())
+        active_event = self.nav.events.active_event()
+        if not guest_pseudo or active_event is None:
+            return
+        before_path = pair_photo_path(self.config, guest_pseudo, active_event.started_at, "before")
+        after_path = pair_photo_path(self.config, guest_pseudo, active_event.started_at, "after")
+        if before_path.exists() and after_path.exists():
+            return
+        self.session.event_id = active_event.id
+        self.session.event_started_at = active_event.started_at if active_event is not None else 0.0
+        self.session.before_after_stage = "after" if before_path.exists() else "before"
+        self.session.photo_format = "single"
+        self.session.photo_orientation = "landscape"
+        self.session.background_path = None
+        self.session.frame_mode = False
+        self.session.frame_path = None
+        self.session.clear_virtual_masks()
+        self._clear_challenge()
+        self.nav.go_to("capture")
 
     def _clear_challenge(self) -> None:
         self.session.challenge_id = ""

@@ -6,6 +6,7 @@ rapide de la pose prise), assemblées en bande verticale à la fin.
 from __future__ import annotations
 
 import logging
+import time
 from enum import Enum, auto
 from pathlib import Path
 
@@ -13,19 +14,22 @@ from datetime import datetime
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import QSize, Qt, QTimer
-from PyQt6.QtGui import QImage, QIcon, QPixmap
+from PyQt6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtGui import QImage, QIcon, QMovie, QPixmap
 from PyQt6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QScrollArea, QScroller, QStyle, QToolButton, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QLabel, QScrollArea, QScroller, QStackedLayout, QStyle, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 from ...core import (
     accessories, backgrounds, body_cutouts, frames, gif_builder, storage, strip_builder, virtual_masks,
 )
 from ...core.challenge_stamp import stamp_challenge_reference, stamp_challenge_title
-from ...core.compositor import SceneRenderer
+from ...core.fight_background import customize_fight_background
+from ...core.wanted_poster import stamp_wanted_poster
+from ...core.compositor import SceneRenderer, crop_to_portrait
 from ...core.qt_image import bgr_to_qimage
-from ...core.segmentation import SegmentationError
+from ...core.segmentation import RVM_MODEL_FILENAME, RvmMattingSegmenter, SegmentationError
 from ...core.webcam import shrink
 from ...paths import resource_path
 from ..widgets.big_button import BigButton
@@ -43,6 +47,53 @@ PROCESS_ERROR = "Le détourage a échoué.\nRéessaie, ou reviens en arrière et
 FRAME_ERROR = "Impossible de charger ce cadre.\nChoisis-en un autre ou reviens à l'écran précédent."
 FLASH_PAUSE_MS = 700        # on laisse le flash se voir avant de passer à l'aperçu du résultat
 POSE_REVIEW_MS = 1600       # photomaton : durée d'affichage de la pose qui vient d'être prise
+
+
+PHOTO_DEVELOPMENT_TIMEOUT_MS = 5000
+PHOTO_DEVELOPMENT_MINIMUM_MS = 3000
+
+
+class _PhotoRenderSignals(QObject):
+    finished = pyqtSignal(int, object, object)
+
+
+class _PhotoRenderTask(QRunnable):
+    """Détoure toutes les images capturées hors du fil de l'interface."""
+
+    def __init__(self, job_id: int, renderer: SceneRenderer, frames: list[np.ndarray],
+                 signals: _PhotoRenderSignals,
+                 matting_model_path: Path, downsample_ratio: float) -> None:
+        super().__init__()
+        self._job_id = job_id
+        self._renderer = renderer
+        self._frames = frames
+        self._signals = signals
+        self._matting_model_path = matting_model_path
+        self._downsample_ratio = downsample_ratio
+
+    def run(self) -> None:
+        started = time.perf_counter()
+        try:
+            log.info("Post-traitement RVM de %d image(s) caméra figée(s) en %dx%d (ratio %.2f)",
+                     len(self._frames), self._frames[0].shape[1], self._frames[0].shape[0],
+                     self._downsample_ratio)
+            matting = RvmMattingSegmenter(
+                self._matting_model_path, self._downsample_ratio)
+            try:
+                results = []
+                for frame in self._frames:
+                    alpha = matting.segment(frame)
+                    log.info("Alpha RVM : %.1f%% de pixels conservés",
+                             float(np.mean(alpha > 0.5)) * 100)
+                    results.append(self._renderer.render_photo(frame, alpha))
+            finally:
+                matting.close()
+            self._signals.finished.emit(self._job_id, results, None)
+            log.info("Post-traitement RVM terminé en %.0f ms",
+                     (time.perf_counter() - started) * 1000)
+        except Exception as exc:
+            log.exception("Détourage final en échec")
+            self._signals.finished.emit(self._job_id, None, str(exc))
 
 
 class State(Enum):
@@ -65,6 +116,13 @@ class CaptureScreen(BaseScreen):
         self._error_text = ""
         self._renderer: SceneRenderer | None = None
         self._last_source_frame: np.ndarray | None = None
+        self._last_development_source: np.ndarray | None = None
+        self._development_sources: list[np.ndarray] = []
+        self._development_effect_sources: list[np.ndarray] = []
+        self._photo_render_job_id = 0
+        self._photo_development_started_at = 0.0
+        self._photo_render_signals = _PhotoRenderSignals(self)
+        self._photo_render_signals.finished.connect(self._on_photo_rendered)
         self._background_cache: tuple | None = None   # (chemin, image) : évite de relire le décor à chaque reprise
         self._frame_overlay: np.ndarray | None = None
         self._frame_gallery_open = False
@@ -80,6 +138,15 @@ class CaptureScreen(BaseScreen):
         self._dance_auto_started = False
 
         self._preview = PreviewWidget()
+        self._development_animation = QLabel()
+        self._development_animation.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._development_animation.setObjectName("photoDevelopmentAnimation")
+        self._development_movie: QMovie | None = None
+        self._development_view = QWidget()
+        self._development_view_stack = QStackedLayout(self._development_view)
+        self._development_view_stack.setContentsMargins(0, 0, 0, 0)
+        self._development_view_stack.addWidget(self._preview)
+        self._development_view_stack.addWidget(self._development_animation)
         self._frame_panel = QWidget()
         frame_layout = QVBoxLayout(self._frame_panel)
         frame_layout.setContentsMargins(0, 0, 0, 0)
@@ -158,7 +225,7 @@ class CaptureScreen(BaseScreen):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(px(30), px(30), px(30), px(30))
         layout.setSpacing(px(16))
-        layout.addWidget(self._preview, 1)
+        layout.addWidget(self._development_view, 1)
         layout.addWidget(self._frame_panel)
         layout.addWidget(self._mask_panel)
         layout.addWidget(self._status)
@@ -208,6 +275,9 @@ class CaptureScreen(BaseScreen):
         self._body_mask_option.setText("Diagnostic : aucun")
         self._preview.overlay.clear()
         self._preview.set_dance_pose(None)
+        if self._development_movie is not None:
+            self._development_movie.stop()
+        self._development_view_stack.setCurrentWidget(self._preview)
         camera = self.nav.camera
         camera.set_preview_processor(None)
         camera.set_preview_enabled(False)
@@ -249,14 +319,21 @@ class CaptureScreen(BaseScreen):
             self._accessory_processor.close()
             self._accessory_processor = None
         is_dance = self.session.challenge_type == "dance"
+        is_wanted = self.session.challenge_type == "wanted"
+        is_fighter = self.session.challenge_type == "street_fighter"
+        is_before_after = bool(self.session.before_after_stage)
         self._frame_option.setVisible(
-            self.session.photo_format == "single" and not is_dance)
-        self._mask_option.setVisible(not is_dance)
+            self.session.photo_format == "single" and not is_dance
+            and not is_wanted and not is_fighter and not is_before_after)
+        self._mask_option.setVisible(not is_dance and not is_wanted and not is_fighter and not is_before_after)
         if is_dance:
             self.session.clear_virtual_masks()
             self._mask_panel.hide()
         else:
             self._prepare_mask_gallery()
+            if is_wanted or is_fighter or is_before_after:
+                self._mask_option.hide()
+                self._mask_panel.hide()
         if self.session.frame_mode:
             self._frame_panel.setVisible(self._frame_gallery_open)
             if not self._prepare_frame():
@@ -281,6 +358,18 @@ class CaptureScreen(BaseScreen):
                        if self.session.challenge_body_cutouts else BACKGROUND_ERROR)
             self._fail(message)
             return False
+        if is_fighter:
+            opponent = self.session.challenge_opponent_path
+            if opponent is None:
+                self._fail("Aucun héros n'a été sélectionné pour ce défi.")
+                return False
+            try:
+                background = customize_fight_background(
+                    background, self.session.display_name, opponent)
+            except Exception:
+                log.exception("Impossible de préparer le fond du combat")
+                self._fail("Impossible de préparer le fond du combat. Vérifie le fichier du héros.")
+                return False
         try:
             segmenter = self.nav.get_segmenter()
         except SegmentationError as exc:
@@ -303,7 +392,9 @@ class CaptureScreen(BaseScreen):
             if self._body_cutout_processor is not None else None
         )
         self._renderer = SceneRenderer(
-            segmenter, background, mask_modifier, preview_mask_modifier)
+            segmenter, background, mask_modifier, preview_mask_modifier,
+            orientation=self.session.photo_orientation,
+            subject_offset_x=-0.18 if is_fighter else 0.0)
         self._update_preview_processor()
         return True
 
@@ -371,15 +462,24 @@ class CaptureScreen(BaseScreen):
         self._select_masks([path for path in selected if path in self._mask_assets])
 
     def _toggle_mask(self, path: Path, checked: bool) -> None:
-        selected = set(self.session.virtual_mask_paths)
+        selected = list(self.session.virtual_mask_paths)
         if checked:
-            selected.add(path)
+            anchor = self._mask_assets[path].anchor
+            selected = [existing for existing in selected
+                        if existing not in self._mask_assets
+                        or self._mask_assets[existing].anchor != anchor]
+            selected.append(path)
         else:
-            selected.discard(path)
-        self._select_masks(sorted(selected, key=lambda item: item.name.casefold()))
+            selected = [existing for existing in selected if existing != path]
+        self._select_masks(selected)
 
     def _select_masks(self, paths: list[Path]) -> None:
         paths = list(dict.fromkeys(path for path in paths if path in self._mask_assets))
+        # Un seul masque par emplacement ; en cas de doublon, garder le dernier choisi.
+        unique_by_anchor: dict[str, Path] = {}
+        for path in paths:
+            unique_by_anchor[self._mask_assets[path].anchor] = path
+        paths = list(unique_by_anchor.values())
         self.session.virtual_mask_paths = paths
         self.session.virtual_mask_path = paths[0] if paths else None
         self._mask_processor = None
@@ -411,24 +511,34 @@ class CaptureScreen(BaseScreen):
 
     def _update_preview_processor(self) -> None:
         """Compose décor/cadre et masque dans cet ordre, pour l'aperçu webcam."""
+        is_wanted = self.session.challenge_type == "wanted"
         scene_processor = self._renderer.render_preview if self._renderer and (
-            self.config.apercu_incruste or self.session.challenge_body_cutouts) else None
+            self.config.apercu_incruste or self.session.challenge_body_cutouts
+            or self.session.challenge_type == "street_fighter") else None
         frame_overlay = self._frame_overlay if self.session.frame_mode else None
         mask_processor = self._mask_processor
-        if scene_processor is None and frame_overlay is None and mask_processor is None:
+        if (not is_wanted and scene_processor is None and frame_overlay is None and mask_processor is None
+                and self.session.photo_orientation != "portrait"):
             self.nav.camera.set_preview_processor(None)
             return
 
         def process(frame: np.ndarray) -> np.ndarray:
+            if is_wanted:
+                return stamp_wanted_poster(
+                    frame, self.session.wanted_accusation, self.session.wanted_bounty)
             if self._body_mask_debug_mode == 2 and self._body_cutout_processor is not None:
-                return self._body_cutout_processor.render_parsing_debug_preview(frame)
+                image = self._body_cutout_processor.render_parsing_debug_preview(frame)
+                return crop_to_portrait(image) if self.session.photo_orientation == "portrait" else image
             if self._body_mask_debug_mode == 1 and self._renderer is not None:
                 return self._renderer.render_mask_debug_preview(frame)
             rendered = scene_processor(frame) if scene_processor is not None else frame
+            source = crop_to_portrait(frame) if self.session.photo_orientation == "portrait" else frame
+            if scene_processor is None:
+                rendered = source
             if frame_overlay is not None:
                 rendered = frames.apply_frame(rendered, frame_overlay)
             if mask_processor is not None:
-                rendered = mask_processor.process_preview(frame, rendered)
+                rendered = mask_processor.process_preview(source, rendered)
             return rendered
 
         self.nav.camera.set_preview_processor(process)
@@ -461,6 +571,10 @@ class CaptureScreen(BaseScreen):
             self._status.setText(self._ready_status_text())
 
     def _ready_status_text(self) -> str:
+        if self.session.before_after_stage == "before":
+            return "Fais ta photo de début de soirée et reviens en faire une autre en fin de soirée avant de partir."
+        if self.session.before_after_stage == "after":
+            return "Fais ta photo de fin de soirée avant de partir : elle sera gardée avec ta photo de début."
         planned = self._planned_poses()
         message = ("Place-toi et prends la photo !" if self.session.frame_mode else
                    f"Prépare-toi : {planned} images pour ton GIF animé !" if self.session.photo_format == "gif" else
@@ -559,7 +673,9 @@ class CaptureScreen(BaseScreen):
         return True
 
     def _go_back(self) -> None:
-        if self.session.challenge_id:
+        if self.session.before_after_stage:
+            self.nav.go_to("format_select")
+        elif self.session.challenge_id:
             self.nav.go_to("challenge")
         elif self.session.photo_format == "gif":
             self.nav.go_to("gif_options")
@@ -595,7 +711,7 @@ class CaptureScreen(BaseScreen):
         frame_ready = not self.session.frame_mode or self._frame_overlay is not None
         self._action.setEnabled(state in (State.READY, State.ERROR) and frame_ready)
         self._action.setVisible(self.session.challenge_type != "dance" or state is State.ERROR)
-        if self.session.challenge_type == "dance":
+        if self.session.challenge_type == "dance" or self.session.before_after_stage:
             self._frame_option.hide()
             self._mask_option.hide()
             self._frame_panel.hide()
@@ -612,6 +728,8 @@ class CaptureScreen(BaseScreen):
             if self.session.challenge_type == "dance" and not self._dance_auto_started:
                 self._dance_auto_started = True
                 QTimer.singleShot(0, self._start_sequence)
+        elif state is State.COUNTING and self.session.before_after_stage:
+            self._status.setText(self._ready_status_text())
         elif state is State.ERROR:
             self._preview.set_message(self._error_text)
 
@@ -662,9 +780,13 @@ class CaptureScreen(BaseScreen):
             return
         self._total = self._planned_poses()
         self._poses = []
-        active_event = self.nav.events.active_event()
-        self.session.event_id = active_event.id if active_event is not None else ""
-        self.session.event_started_at = active_event.started_at if active_event is not None else 0.0
+        self._last_development_source = None
+        self._development_sources = []
+        self._development_effect_sources = []
+        if not self.session.before_after_stage:
+            active_event = self.nav.events.active_event()
+            self.session.event_id = active_event.id if active_event is not None else ""
+            self.session.event_started_at = active_event.started_at if active_event is not None else 0.0
         self._start_countdown(self.config.duree_decompte)
 
     def _start_countdown(self, seconds: int) -> None:
@@ -707,7 +829,8 @@ class CaptureScreen(BaseScreen):
         if self.config.miroir:
             # même inversion que l'aperçu : la photo est exactement ce que l'invité a vu
             frame = cv2.flip(frame, 1)   # avant le décor : le décor n'est jamais inversé
-        self._last_source_frame = frame.copy()
+        source_frame = crop_to_portrait(frame) if self.session.photo_orientation == "portrait" else frame
+        self._last_development_source = frame.copy()
         if self._renderer is not None:
             try:
                 frame = self._renderer.render_photo(frame)
@@ -715,6 +838,9 @@ class CaptureScreen(BaseScreen):
                 log.exception("Échec du détourage de la photo")
                 self._fail(PROCESS_ERROR)
                 return None
+        else:
+            frame = source_frame
+        self._last_source_frame = source_frame.copy()
         # Le cadre est superposé après le décor, comme dans l'aperçu en direct.
         # Il doit aussi être appliqué lorsque le détourage/décor est actif.
         if self.session.frame_mode and self._frame_overlay is not None:
@@ -741,6 +867,153 @@ class CaptureScreen(BaseScreen):
                 log.error("Accessoire de défi indisponible : %s", exc)
         return frame
 
+    def _apply_captured_effects(
+        self, frame: np.ndarray, source_frame: np.ndarray | None = None,
+    ) -> np.ndarray | None:
+        source = source_frame if source_frame is not None else self._last_source_frame
+        if source is None:
+            return None
+        if self.session.frame_mode and self._frame_overlay is not None:
+            try:
+                frame = frames.apply_frame(frame, self._frame_overlay)
+            except Exception:
+                log.exception("Frame application failed after capture")
+                self._fail(FRAME_ERROR)
+                return None
+        if self._mask_processor is not None:
+            frame = self._mask_processor.apply_photo(source, frame)
+        if self.session.challenge_accessory is not None:
+            try:
+                if self._accessory_processor is None:
+                    self._accessory_processor = accessories.AccessoryRenderer(
+                        self.config.dossier_modeles / accessories.POSE_MODEL_FILENAME,
+                        self.config.dossier_modeles / accessories.HAND_MODEL_FILENAME,
+                        self.session.challenge_accessory,
+                        image_is_mirrored=self.config.miroir,
+                    )
+                frame, _applied = self._accessory_processor.apply_photo(
+                    source, frame)
+            except accessories.AccessoryError as exc:
+                log.error("Accessoire de défi indisponible : %s", exc)
+        return frame
+
+    def _start_photo_development(self) -> None:
+        renderer = self._renderer
+        self._photo_render_job_id += 1
+        job_id = self._photo_render_job_id
+        self._photo_development_started_at = time.monotonic()
+        animation_path = self.config.dossier_theme / "visuels" / "Développement en cours.gif"
+        if not animation_path.is_file():
+            animation_path = (self.config.dossier_themes / "Lola18" / "visuels"
+                              / "Développement en cours.gif")
+        if animation_path.is_file():
+            if self._development_movie is not None:
+                self._development_movie.stop()
+                self._development_movie.deleteLater()
+            self._development_movie = QMovie(str(animation_path))
+            if self._development_movie.isValid():
+                self._development_animation.setMovie(self._development_movie)
+                self._development_view_stack.setCurrentWidget(self._development_animation)
+                self._development_movie.start()
+                self._status.clear()
+            else:
+                self._development_movie.deleteLater()
+                self._development_movie = None
+                self._status.setText("D\u00e9veloppement de la photo en cours\u2026")
+        else:
+            self._status.setText("D\u00e9veloppement de la photo en cours\u2026")
+        self.nav.camera.set_preview_enabled(False)
+        matting_path = self.config.dossier_modeles / RVM_MODEL_FILENAME
+        if renderer is None or not self._development_sources or not matting_path.is_file():
+            if renderer is not None and self._development_sources and not matting_path.is_file():
+                log.warning("Modèle RVM absent : images prises conservées sans post-traitement")
+            QTimer.singleShot(
+                PHOTO_DEVELOPMENT_MINIMUM_MS,
+                lambda current=job_id: self._finish_without_photo_render(current),
+            )
+            return
+        count = len(self._development_sources)
+        ratio = 0.4 if count == 1 else (0.25 if count <= 8 else 0.1)
+        QThreadPool.globalInstance().start(
+            _PhotoRenderTask(job_id, renderer, self._development_sources,
+                             self._photo_render_signals, matting_path, ratio))
+        QTimer.singleShot(
+            PHOTO_DEVELOPMENT_TIMEOUT_MS,
+            lambda current=job_id: self._photo_development_timeout(current),
+        )
+
+    def _finish_without_photo_render(self, job_id: int) -> None:
+        if job_id != self._photo_render_job_id or not self._active or self._state is not State.SAVING:
+            return
+        if self._development_movie is not None:
+            self._development_movie.stop()
+        self._development_view_stack.setCurrentWidget(self._preview)
+        self._development_sources.clear()
+        self._development_effect_sources.clear()
+        self._save_and_finish()
+
+    def _on_photo_rendered(self, job_id: int, frames, error) -> None:
+        if job_id != self._photo_render_job_id or not self._active or self._state is not State.SAVING:
+            return
+        self._photo_render_job_id += 1
+        elapsed_ms = (time.monotonic() - self._photo_development_started_at) * 1000
+        remaining_ms = PHOTO_DEVELOPMENT_MINIMUM_MS - elapsed_ms
+        if remaining_ms > 0:
+            QTimer.singleShot(
+                round(remaining_ms),
+                lambda results=frames, failure=error: self._finish_photo_render(results, failure),
+            )
+            return
+        self._finish_photo_render(frames, error)
+
+    def _finish_photo_render(self, frames, error) -> None:
+        if not self._active or self._state is not State.SAVING:
+            return
+        if self._development_movie is not None:
+            self._development_movie.stop()
+        self._development_view_stack.setCurrentWidget(self._preview)
+        if (error is not None or not isinstance(frames, list)
+                or len(frames) != len(self._poses)
+                or len(self._development_effect_sources) != len(self._poses)):
+            log.error("D\u00e9tourage final ignor\u00e9 : %s", error)
+            self._status.setText("Développement indisponible : photos de la prise conservées.")
+            self._development_sources.clear()
+            self._development_effect_sources.clear()
+            self._save_and_finish()
+            return
+        developed = []
+        for index, (frame, source) in enumerate(zip(frames, self._development_effect_sources)):
+            effected = self._apply_captured_effects(frame, source)
+            developed.append(effected if effected is not None else self._poses[index])
+        self._poses = developed
+        self._development_sources.clear()
+        self._save_and_finish()
+
+    def _photo_development_timeout(self, job_id: int) -> None:
+        if job_id != self._photo_render_job_id or not self._active or self._state is not State.SAVING:
+            return
+        log.warning("D\u00e9tourage final au-del\u00e0 de %d ms : rendus de prise conserv\u00e9s",
+                    PHOTO_DEVELOPMENT_TIMEOUT_MS)
+        self._photo_render_job_id += 1
+        if self._development_movie is not None:
+            self._development_movie.stop()
+        self._development_view_stack.setCurrentWidget(self._preview)
+        self._status.setText("Développement trop long : photos de la prise conservées.")
+        self._development_sources.clear()
+        self._development_effect_sources.clear()
+        self._save_and_finish()
+
+    def _continue_capture(self, frame: np.ndarray) -> None:
+        self._poses.append(frame)
+        if len(self._poses) < self._total:
+            if self.session.photo_format == "gif" and self.session.gif_capture_mode == "burst":
+                self._status.setText(f"Image {len(self._poses)}/{self._total}\u2026")
+                QTimer.singleShot(self.config.gif_intervalle_rafale_ms, self._capture_burst_frame)
+            else:
+                self._show_pose(frame)
+        else:
+            self._start_photo_development()
+
     def _capture_pose(self) -> None:
         self._set_state(State.SAVING)
         self.nav.capture_display.clear_countdown()
@@ -751,15 +1024,11 @@ class CaptureScreen(BaseScreen):
         frame = self._grab_final_frame()
         if frame is None:
             return
-        self._poses.append(frame)
-        if len(self._poses) < self._total:
-            if self.session.photo_format == "gif" and self.session.gif_capture_mode == "burst":
-                self._status.setText(f"Image {len(self._poses)}/{self._total}…")
-                QTimer.singleShot(self.config.gif_intervalle_rafale_ms, self._capture_burst_frame)
-            else:
-                self._show_pose(frame)
-        else:
-            self._save_and_finish()
+        if (self._renderer is not None and self._last_development_source is not None
+                and self._last_source_frame is not None):
+            self._development_sources.append(self._last_development_source.copy())
+            self._development_effect_sources.append(self._last_source_frame.copy())
+        self._continue_capture(frame)
 
     def _capture_burst_frame(self) -> None:
         if self._active and self._state is State.SAVING:
@@ -782,9 +1051,15 @@ class CaptureScreen(BaseScreen):
         challenge_instruction = self.session.challenge_instruction.strip()
         challenge_reference = self.session.challenge_reference_png
         challenge_colors = self.nav.theme.colors if self.nav.theme else None
-        stamp_result = lambda frame: stamp_challenge_reference(
-            stamp_challenge_title(frame, challenge_title, challenge_instruction, challenge_colors),
-            challenge_reference, challenge_colors)
+        if self.session.challenge_type == "wanted":
+            stamp_result = lambda frame: stamp_wanted_poster(
+                frame, self.session.wanted_accusation, self.session.wanted_bounty)
+        elif self.session.challenge_type == "street_fighter":
+            stamp_result = lambda frame: frame
+        else:
+            stamp_result = lambda frame: stamp_challenge_reference(
+                stamp_challenge_title(frame, challenge_title, challenge_instruction, challenge_colors),
+                challenge_reference, challenge_colors)
         event_started_at = (datetime.fromtimestamp(self.session.event_started_at)
                             if self.session.event_started_at else None)
         try:
@@ -813,14 +1088,16 @@ class CaptureScreen(BaseScreen):
                 photo = stamp_result(self._poses[0])
                 path = storage.save_photo(self.config, photo, guest, event_started_at=event_started_at)
                 self.session.photos.append(path)
-                self.session.photo_source_frame = self._last_source_frame
+                self.session.photo_source_frame = (
+                    self._development_effect_sources[0].copy()
+                    if self._development_effect_sources else self._last_source_frame)
                 self.session.photo_style = "original"
                 self.session.photo_style_person_only = False
             else:
                 style = strip_builder.StripStyle(
                     title=self.config.pm_titre, date_text=datetime.now().strftime("%d/%m/%Y"),
                     background=self.config.pm_couleur_fond, text_color=self.config.pm_couleur_texte)
-                strip = strip_builder.build_strip(self._poses, style)
+                strip = strip_builder.build_strip(self._poses, style, self.session.photo_orientation)
                 strip = stamp_result(strip)
                 path, pose_paths = storage.save_strip(
                     self.config, strip, self._poses, guest, event_started_at=event_started_at)
@@ -834,6 +1111,7 @@ class CaptureScreen(BaseScreen):
             self._fail(SAVE_ERROR)
             return
         self._poses = []
+        self._development_effect_sources.clear()
         QTimer.singleShot(FLASH_PAUSE_MS, self._finish)
 
     def _finish(self) -> None:

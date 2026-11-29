@@ -41,6 +41,12 @@ PARSING_LABELS = {
     "belt": 8,
     "scarf": 17,
 }
+PERSON_SUPPORT_LABELS = np.array((
+    PARSING_LABELS["left_leg"], PARSING_LABELS["right_leg"],
+    PARSING_LABELS["left_arm"], PARSING_LABELS["right_arm"],
+    PARSING_LABELS["pants"], PARSING_LABELS["skirt"], PARSING_LABELS["dress"],
+    PARSING_LABELS["upper_clothes"],
+), dtype=np.uint8)
 PARSING_DEBUG_CLASSES = (
     (PARSING_LABELS["pants"], (255, 0, 255), "pantalon"),
     (PARSING_LABELS["left_leg"], (255, 180, 0), "jambes"),
@@ -221,6 +227,33 @@ def build_body_part_mask(
     return 1.0 - hidden.astype(np.float32) / 255.0
 
 
+def recover_person_parts(person_mask: np.ndarray, support_mask: np.ndarray) -> np.ndarray:
+    """Ajoute au masque principal les parties corporelles reconnues sur la photo fixe."""
+    if person_mask.shape != support_mask.shape:
+        support_mask = cv2.resize(
+            support_mask, (person_mask.shape[1], person_mask.shape[0]),
+            interpolation=cv2.INTER_LINEAR)
+    height, width = person_mask.shape
+    radius = max(6, round(min(height, width) * 0.025))
+    near_person = cv2.dilate(
+        (person_mask > 0.25).astype(np.uint8),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)),
+    ) > 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        (support_mask > 0.5).astype(np.uint8), connectivity=8)
+    nearby_parts = np.zeros((height, width), dtype=np.uint8)
+    min_area = max(12, round(height * width * 0.00002))
+    for label in range(1, count):
+        if stats[label, cv2.CC_STAT_AREA] >= min_area:
+            component = labels == label
+            if np.any(component & near_person):
+                nearby_parts[component] = 1
+    if not np.any(nearby_parts):
+        return person_mask
+    support = cv2.GaussianBlur(nearby_parts.astype(np.float32), (0, 0), sigmaX=1.5)
+    return np.maximum(person_mask, np.clip(support * 0.9, 0.0, 1.0))
+
+
 class BodyCutoutRenderer:
     """Segmente vêtements et parties du corps, puis les retire du masque de personne."""
 
@@ -390,6 +423,58 @@ class BodyCutoutRenderer:
                 f"Tailles incompatibles : image {frame.shape}, masque {person_mask.shape}")
         labels, landmarks = self._segment_parts_photo(frame)
         return self._apply_labels(frame, person_mask, labels, landmarks)
+
+    def person_support_mask(
+        self, frame: np.ndarray, person_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Repère les parties du corps et vêtements dans un cadrage agrandi.
+
+        Le parseur corporel n'accepte que 192x192 pixels. Lui donner l'image paysage
+        complète réduisait une personne éloignée à quelques dizaines de pixels. On
+        utilise le masque du premier passage uniquement pour cadrer la personne,
+        puis le parseur travaille directement sur les pixels de la photo originale.
+        """
+        height, width = frame.shape[:2]
+        if person_mask is None:
+            labels, _ = self._segment_parts_photo(frame)
+            return np.isin(labels, PERSON_SUPPORT_LABELS).astype(np.float32)
+        if person_mask.shape != (height, width):
+            person_mask = cv2.resize(
+                person_mask, (width, height), interpolation=cv2.INTER_LINEAR)
+
+        ys, xs = np.where(person_mask > 0.25)
+        if not len(xs):
+            return np.zeros((height, width), dtype=np.float32)
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        subject_h, subject_w = y1 - y0, x1 - x0
+        # Un carré autour du corps conserve une marge pour les membres que le
+        # masque initial aurait coupés, tout en évitant de réduire toute la scène.
+        side = max(subject_h * 1.35, subject_w * 1.2, 32)
+        center_x, center_y = (x0 + x1) / 2, (y0 + y1) / 2
+        left = max(0, int(round(center_x - side / 2)))
+        top = max(0, int(round(center_y - side / 2)))
+        right = min(width, int(round(center_x + side / 2)))
+        bottom = min(height, int(round(center_y + side / 2)))
+        # Près du bord, le carré est décalé vers l'intérieur sans perdre sa taille
+        # quand l'image contient assez de pixels.
+        crop_w, crop_h = right - left, bottom - top
+        if crop_w < min(side, width):
+            left, right = (0, round(side)) if left == 0 else (width - round(side), width)
+        if crop_h < min(side, height):
+            top, bottom = (0, round(side)) if top == 0 else (height - round(side), height)
+        left, top = max(0, left), max(0, top)
+        right, bottom = min(width, right), min(height, bottom)
+
+        log.info("Analyse corporelle cadrée : %dx%d (sujet %dx%d)",
+                 right - left, bottom - top, subject_w, subject_h)
+        crop_labels = self._infer_parts(frame[top:bottom, left:right])
+        support_crop = np.isin(crop_labels, PERSON_SUPPORT_LABELS).astype(np.uint8)
+        support_crop = cv2.resize(
+            support_crop, (right - left, bottom - top), interpolation=cv2.INTER_NEAREST)
+        support = np.zeros((height, width), dtype=np.float32)
+        support[top:bottom, left:right] = support_crop
+        return support
 
     def render_parsing_debug_preview(self, frame: np.ndarray) -> np.ndarray:
         labels, _ = self._segment_parts_preview(frame)

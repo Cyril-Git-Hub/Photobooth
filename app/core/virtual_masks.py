@@ -105,6 +105,10 @@ def _describe(path: Path, image: np.ndarray) -> MaskAsset:
     if prefix in {"oreille", "ear"}:
         # Le fichier represente une oreille ; le rendu la duplique en miroir.
         return MaskAsset(path, _display_name(path), image, "ears", 0.25, 0.56)
+    if key.startswith(("epaule_gauche_", "shoulder_left_")):
+        return MaskAsset(path, _display_name(path), image, "shoulder_left", 0.90, 0.50)
+    if key.startswith(("epaule_droite_", "shoulder_right_")):
+        return MaskAsset(path, _display_name(path), image, "shoulder_right", 0.90, 0.50)
     if any(word in key for word in ("couronne", "crown", "chapeau", "hat")):
         return MaskAsset(path, _display_name(path), image, "above", 1.0, 0.08)
     # Anciennes paires d'oreilles fournies avec l'application : elles restent au-dessus de la tete.
@@ -280,6 +284,16 @@ def _apply_mask_in_place(result: np.ndarray, asset: MaskAsset,
                         center_y - target_h // 2, target_w, target_h)
             _blend_bgra(result, cv2.flip(asset.image, 1), right_center - target_w // 2,
                         center_y - target_h // 2, target_w, target_h)
+            continue
+        if asset.anchor in {"shoulder_left", "shoulder_right"}:
+            # Approximation depuis la boîte du visage : un point de départ
+            # placé juste sous le visage, au niveau supérieur des épaules.
+            side = -1 if asset.anchor == "shoulder_left" else 1
+            center_x = x + face_w // 2 + side * round(face_w * 0.58)
+            center_y = y + face_h + round(face_h * 0.08)
+            left = center_x - target_w // 2
+            top = center_y - target_h // 2
+            _blend_bgra(result, asset.image, left, top, target_w, target_h)
             continue
         center_y = y + round(face_h * anchor_y)
         if asset.anchor == "above":
