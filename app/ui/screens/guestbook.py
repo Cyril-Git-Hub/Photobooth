@@ -10,9 +10,10 @@ from pathlib import Path
 import cv2
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QImage, QPixmap
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QMessageBox, QSizePolicy, QVBoxLayout, QWidget
 
-from ...core.video_guestbook import VideoGuestbookRecorder, event_folder
+from ...core.video_guestbook import (VideoGuestbookRecorder, delete_recording, event_folder,
+                                     recording_for_guest, save_recording_owner)
 from ...core.qt_image import bgr_to_qimage
 from ..scale import px
 from ..widgets.big_button import BigButton
@@ -69,6 +70,11 @@ class GuestbookScreen(BaseScreen):
 
         self._actions = QHBoxLayout()
         self._actions.setSpacing(px(20))
+        self._post_actions_widget = QWidget(self)
+        self._post_actions = QVBoxLayout(self._post_actions_widget)
+        self._post_actions.setSpacing(px(20))
+        self._post_actions.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._post_actions_widget.hide()
         self._back = BigButton("Retour", "secondary")
         self._back.clicked.connect(lambda: self.nav.go_to("format_select"))
         self._start = BigButton("Continuer", "notListed")
@@ -85,6 +91,14 @@ class GuestbookScreen(BaseScreen):
         self._validate_video.clicked.connect(self._save_pending_video)
         self._retry_video = BigButton("Refaire la vidéo", "secondary")
         self._retry_video.clicked.connect(self._retry_recording)
+        self._view_existing = BigButton("Voir ma vidéo", "notListed")
+        self._view_existing.clicked.connect(self._view_saved_video)
+        self._replace_existing = BigButton("Refaire ma vidéo", "secondary")
+        self._replace_existing.clicked.connect(self._confirm_replace)
+        self._delete_existing = BigButton("Supprimer ma vidéo", "secondary")
+        self._delete_existing.clicked.connect(self._confirm_delete)
+        self._back_saved_video = BigButton("Retour aux options", "secondary")
+        self._back_saved_video.clicked.connect(self._return_from_saved_video)
 
         self._timer = QTimer(self)
         self._timer.setInterval(250)
@@ -105,6 +119,9 @@ class GuestbookScreen(BaseScreen):
         self._event_id = ""
         self._camera_error_message = ""
         self._showing_video_review = False
+        self._show_saved_video_actions = False
+        self._return_to_saved_actions = False
+        self._existing_video: Path | None = None
         self.nav.camera.preview_ready.connect(self._on_preview)
         self.nav.camera.failed.connect(self._on_camera_failed)
         self.apply_theme(nav.theme)
@@ -130,9 +147,11 @@ class GuestbookScreen(BaseScreen):
         layout.addWidget(self._message)
         layout.addWidget(self._preview, 1)
         layout.addWidget(self._timer_label)
+        layout.addWidget(self._post_actions_widget, 1)
         layout.addLayout(self._actions)
 
     def on_enter(self) -> None:
+        self._show_saved_video_actions = False
         self.nav.capture_display.set_live_preview(False)
         self._event_id = self.session.event_id
         self._preview.clear()
@@ -149,9 +168,16 @@ class GuestbookScreen(BaseScreen):
         QTimer.singleShot(0, self._scale_hero_image)
         self._timer_label.clear()
         self._stop_video_preview()
-        self._show_actions(self._start)
         self._message.clear()
         self._message.hide()
+        self._existing_video = recording_for_guest(self.config, self._event_id, self.session.display_name)
+        if self._existing_video is not None:
+            self._invitation.hide()
+            self._message.setText("Tu as déjà enregistré une vidéo pour cette soirée. Tu peux la revoir, la supprimer ou la refaire.")
+            self._message.show()
+            self._show_actions(self._view_existing, self._replace_existing, self._delete_existing)
+        else:
+            self._show_actions(self._start)
 
     def _load_hero_image(self) -> None:
         theme_folder = getattr(self.nav.theme, "folder", self.config.dossier_theme)
@@ -391,11 +417,15 @@ class GuestbookScreen(BaseScreen):
         self._stop_video_preview()
         try:
             self._pending_video.replace(self._final_video)
+            save_recording_owner(self._final_video, self.session.display_name)
         except OSError as exc:
             log.exception("Enregistrement validé du livre d'or impossible")
             self._message.setText(f"La vidéo n'a pas pu être enregistrée : {exc}")
             self._message.show()
             return
+        if self._existing_video is not None and self._existing_video != self._final_video:
+            delete_recording(self._existing_video)
+        self._existing_video = self._final_video
         log.info("Vidéo du livre d'or enregistrée : %s", self._final_video)
         try:
             self._pending_video.parent.rmdir()
@@ -406,7 +436,71 @@ class GuestbookScreen(BaseScreen):
         self._final_video = None
         self._preview.hide()
         self._message.setText("Merci ! Ton message vidéo est enregistré pour cette soirée.")
-        self._show_actions(self._done)
+        self._message.setText("Merci ! Ta vidéo est enregistrée. Tu peux la revoir, la supprimer ou la refaire.")
+        self._show_saved_video_actions = True
+        self._show_actions(self._view_existing, self._replace_existing, self._delete_existing, self._done)
+
+    def _view_saved_video(self) -> None:
+        if self._existing_video is None or not self._existing_video.is_file():
+            self._existing_video = recording_for_guest(self.config, self._event_id, self.session.display_name)
+        if self._existing_video is None:
+            self._message.setText("Aucune vidéo enregistrée pour cet invité.")
+            self._show_actions(self._start)
+            return
+        self._return_to_saved_actions = self._show_saved_video_actions
+        self._show_saved_video_actions = False
+        self._showing_video_review = True
+        self._hero_image.hide()
+        self._invitation_title.hide()
+        self._title.hide()
+        self._invitation.hide()
+        self._preview.show()
+        self._start_video_preview(self._existing_video)
+        self._message.setText("Voici ta vidéo. Elle reste enregistrée tant que tu ne la supprimes pas ou ne la remplaces pas.")
+        self._show_actions(self._back_saved_video)
+
+    def _return_from_saved_video(self) -> None:
+        self._stop_video_preview()
+        self._showing_video_review = False
+        self._preview.hide()
+        self._hero_image.show()
+        self._invitation_title.show()
+        self._title.show()
+        self._invitation.setVisible(self._existing_video is None)
+        self._show_saved_video_actions = self._return_to_saved_actions
+        self._message.setText("Tu as déjà enregistré une vidéo pour cette soirée. Tu peux la revoir, la supprimer ou la refaire.")
+        self._show_actions(self._view_existing, self._replace_existing, self._delete_existing,
+                           self._done if self._return_to_saved_actions else self._back)
+
+    def _confirm_delete(self) -> None:
+        if self._existing_video is None:
+            return
+        dialog = QMessageBox(QMessageBox.Icon.Warning, "Supprimer la vidéo ?",
+                             "Cette action supprimera définitivement ta vidéo du livre d'or. Elle ne pourra pas être récupérée.",
+                             QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes, self)
+        dialog.button(QMessageBox.StandardButton.Cancel).setText("Non")
+        dialog.button(QMessageBox.StandardButton.Yes).setText("Oui")
+        if dialog.exec() != QMessageBox.StandardButton.Yes:
+            return
+        self._show_saved_video_actions = False
+        self._stop_video_preview()
+        delete_recording(self._existing_video)
+        self._existing_video = None
+        self._preview.hide()
+        self._message.setText("Ta vidéo a été supprimée. Tu peux en enregistrer une nouvelle.")
+        self._show_actions(self._start, self._done)
+
+    def _confirm_replace(self) -> None:
+        dialog = QMessageBox(QMessageBox.Icon.Warning, "Refaire la vidéo ?",
+                             "Ta vidéo actuelle sera remplacée uniquement si tu valides la nouvelle. Si tu annules, l'ancienne sera conservée.",
+                             QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes, self)
+        dialog.button(QMessageBox.StandardButton.Cancel).setText("Non")
+        dialog.button(QMessageBox.StandardButton.Yes).setText("Oui")
+        if dialog.exec() == QMessageBox.StandardButton.Yes:
+            self._show_saved_video_actions = False
+            self._stop_video_preview()
+            self._discard_pending_video()
+            self._accept()
 
     def _retry_recording(self) -> None:
         self._discard_pending_video()
@@ -487,16 +581,39 @@ class GuestbookScreen(BaseScreen):
 
     def _show_actions(self, *buttons) -> None:
         all_buttons = (self._start, self._record, self._stop, self._done, self._back,
-                       self._cancel, self._validate_video, self._retry_video)
+                       self._cancel, self._validate_video, self._retry_video,
+                       self._view_existing, self._replace_existing, self._delete_existing,
+                       self._back_saved_video)
         for button in all_buttons:
             button.hide()
+        post_validation_menu = self._show_saved_video_actions
+        self._post_actions_widget.setVisible(post_validation_menu)
         while self._actions.count():
             self._actions.takeAt(0)
-        self._actions.addStretch(1)
-        decision_buttons = (self._cancel, self._validate_video, self._retry_video)
+        while self._post_actions.count():
+            item = self._post_actions.takeAt(0)
+            if item.layout() is not None:
+                while item.layout().count():
+                    item.layout().takeAt(0)
+        decision_buttons = (self._cancel, self._validate_video, self._retry_video,
+                            self._back_saved_video)
         if (self._stop not in buttons and self._back not in buttons
                 and not any(button in decision_buttons for button in buttons)):
             buttons = (self._back, *buttons)
+        if post_validation_menu:
+            self._post_actions.addStretch(1)
+            row = None
+            for index, button in enumerate(buttons):
+                if index % 2 == 0:
+                    row = QHBoxLayout()
+                    self._post_actions.addLayout(row)
+                    self._post_actions.setAlignment(row, Qt.AlignmentFlag.AlignHCenter)
+                button.setEnabled(True)
+                button.show()
+                row.addWidget(button)
+            self._post_actions.addStretch(1)
+            return
+        self._actions.addStretch(1)
         for button in buttons:
             button.setEnabled(True)
             button.show()

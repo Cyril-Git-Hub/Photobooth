@@ -74,7 +74,9 @@ QDialog#adminDialog QPushButton#adminPatternSetting { font-size: 17px; }
 QDialog#adminDialog QComboBox, QDialog#adminDialog QCheckBox { font-size: 16px; }
 
 QPushButton {
-    border: 2px solid rgba(255, 255, 255, 0.12);
+    border: 2px solid rgba(255, 255, 255, 0.2);
+    border-top-color: rgba(255, 255, 255, 0.42);
+    border-bottom-color: rgba(0, 0, 0, 0.34);
     border-radius: 22px;
     padding: 18px 36px;
     font-size: 30px;
@@ -83,7 +85,11 @@ QPushButton {
 QPushButton#adminAuthButton { border-radius: 14px; padding: 6px 12px; font-size: 19px; }
 QPushButton#adminAuthKey { border-radius: 14px; padding: 2px; font-size: 28px; }
 QPushButton#adminPatternSetting { border-radius: 14px; padding: 6px 12px; font-size: 18px; }
-QPushButton:hover { border-color: rgba(255, 255, 255, 0.42); }
+QPushButton:hover { border-color: rgba(255, 255, 255, 0.58); }
+QPushButton:pressed {
+    border-top-color: rgba(0, 0, 0, 0.28);
+    border-bottom-color: rgba(255, 255, 255, 0.24);
+}
 QPushButton#formatOptionButton { border-radius: 16px; padding: 10px 18px; font-size: 23px; }
 QPushButton#orientationOptionButton { border-radius: 14px; padding: 5px 10px; font-size: 20px; }
 QPushButton#guestNameButton { border-radius: 14px; padding: 6px 10px; font-size: 22px; }
@@ -109,42 +115,42 @@ QLabel#challengeGateHint {
     font-weight: 600;
 }
 QPushButton[variant="primary"] {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ff4d8d, stop:1 #d93a75);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ff78a8, stop:0.42 #f4518c, stop:1 #c92f68);
     color: #ffffff; border-color: rgba(255, 255, 255, 0.24);
 }
 QPushButton[variant="primary"]:pressed { background: #d93a75; }
 QPushButton[variant="secondary"] {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #3b3680, stop:1 #2b2757);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #514b9b, stop:0.42 #393474, stop:1 #211e49);
     color: #f4f1ff;
 }
 QPushButton[variant="secondary"]:pressed { background: #3b3680; }
 QPushButton[variant="man"] {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #3988e8, stop:1 #2465b8);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #69afff, stop:0.42 #3988e8, stop:1 #1d579f);
     color: #ffffff; border-color: rgba(255, 255, 255, 0.24);
 }
 QPushButton[variant="man"]:pressed { background: #2465b8; }
 QPushButton[variant="woman"] {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #f36da8, stop:1 #cf477f);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ff91bf, stop:0.42 #e85b98, stop:1 #b93670);
     color: #ffffff; border-color: rgba(255, 255, 255, 0.24);
 }
 QPushButton[variant="woman"]:pressed { background: #cf477f; }
 QPushButton[variant="notListed"] {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #39a96b, stop:1 #247a4b);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #62d18f, stop:0.42 #32a866, stop:1 #1d7043);
     color: #ffffff; border-color: rgba(255, 255, 255, 0.24);
 }
 QPushButton[variant="notListed"]:pressed { background: #247a4b; }
 QPushButton[variant="surprise"] {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #8b5cf6, stop:1 #6336c9);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ad8aff, stop:0.42 #8154eb, stop:1 #542db1);
     color: #ffffff; border-color: rgba(255, 255, 255, 0.24);
 }
 QPushButton[variant="surprise"]:pressed { background: #6336c9; }
 QPushButton[variant="danger"] {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #b3261e, stop:1 #8c1d18);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #e15a50, stop:0.42 #b3261e, stop:1 #791812);
     color: #ffffff; border-color: rgba(255, 255, 255, 0.2);
 }
 QPushButton[variant="danger"]:pressed { background: #8c1d18; }
 QPushButton[variant="guestbook"] {
-    background: @guestbook_color@;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffe38d, stop:0.45 @guestbook_color@, stop:1 #e8a83d);
     color: #0b0a1a;
     border-color: rgba(255, 209, 102, 0.7);
 }

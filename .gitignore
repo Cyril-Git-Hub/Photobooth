@@ -9,6 +9,7 @@ dist/
 config.ini
 config.ini.bak
 invites.xlsx
+invites.ods
 photos/
 data/
 livre-or/
@@ -50,4 +51,3 @@ models/*.onnx
 
 # Theme prive, conserve localement
 themes/Lola18/
-invites.ods
