@@ -8,8 +8,10 @@ from datetime import datetime
 from pathlib import Path
 
 import cv2
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QMessageBox, QSizePolicy, QVBoxLayout, QWidget
 
 from ...core.video_guestbook import (VideoGuestbookRecorder, delete_recording, event_folder,
@@ -58,6 +60,16 @@ class GuestbookScreen(BaseScreen):
         self._preview.setScaledContents(False)
         self._preview_pixmap = QPixmap()
         self._preview.hide()
+        self._video_widget = QVideoWidget()
+        self._video_widget.setMinimumSize(px(640), px(360))
+        self._video_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self._video_widget.hide()
+        self._audio_output = QAudioOutput(self)
+        self._player = QMediaPlayer(self)
+        self._player.setAudioOutput(self._audio_output)
+        self._player.setVideoOutput(self._video_widget)
+        self._player.mediaStatusChanged.connect(self._loop_video_preview)
+        self._player.errorOccurred.connect(self._video_preview_failed)
         self._countdown_label = QLabel(self._preview)
         self._countdown_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._countdown_label.setStyleSheet(
@@ -111,10 +123,6 @@ class GuestbookScreen(BaseScreen):
         self._pending_video: Path | None = None
         self._pending_folder: Path | None = None
         self._final_video: Path | None = None
-        self._video_capture: cv2.VideoCapture | None = None
-        self._video_preview_timer = QTimer(self)
-        self._video_preview_timer.setInterval(50)
-        self._video_preview_timer.timeout.connect(self._show_video_preview_frame)
         self._recording_started_at = 0.0
         self._event_id = ""
         self._camera_error_message = ""
@@ -146,6 +154,7 @@ class GuestbookScreen(BaseScreen):
         layout.addWidget(self._invitation)
         layout.addWidget(self._message)
         layout.addWidget(self._preview, 1)
+        layout.addWidget(self._video_widget, 1)
         layout.addWidget(self._timer_label)
         layout.addWidget(self._post_actions_widget, 1)
         layout.addLayout(self._actions)
@@ -381,32 +390,30 @@ class GuestbookScreen(BaseScreen):
 
     def _start_video_preview(self, path: Path) -> None:
         self._stop_video_preview()
-        capture = cv2.VideoCapture(str(path))
-        if not capture.isOpened():
-            capture.release()
+        if not path.is_file():
             log.warning("Aperçu de la vidéo impossible : %s", path)
             self._message.setText("Aperçu indisponible. Tu peux quand même valider ou refaire la vidéo.")
             return
-        self._video_capture = capture
-        self._video_preview_timer.start()
-        self._show_video_preview_frame()
-
-    def _show_video_preview_frame(self) -> None:
-        if self._video_capture is None:
-            return
-        ok, frame = self._video_capture.read()
-        if not ok:
-            self._video_capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            ok, frame = self._video_capture.read()
-        if ok:
-            self._preview_pixmap = QPixmap.fromImage(bgr_to_qimage(frame))
-            self._scale_preview_image()
+        self._preview.hide()
+        self._video_widget.show()
+        self._player.setSource(QUrl.fromLocalFile(str(path.resolve())))
+        self._player.play()
 
     def _stop_video_preview(self) -> None:
-        self._video_preview_timer.stop()
-        if self._video_capture is not None:
-            self._video_capture.release()
-            self._video_capture = None
+        self._player.stop()
+        self._player.setSource(QUrl())
+        self._video_widget.hide()
+
+    def _loop_video_preview(self, status) -> None:
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._player.setPosition(0)
+            self._player.play()
+
+    def _video_preview_failed(self, error, message: str) -> None:
+        if error == QMediaPlayer.Error.NoError:
+            return
+        log.warning("Lecture du livre d'or impossible : %s", message)
+        self._message.setText("La lecture de la vidéo est indisponible. Vérifie le format de la vidéo.")
 
     def _save_pending_video(self) -> None:
         if self._pending_video is None or self._final_video is None or not self._pending_video.is_file():
