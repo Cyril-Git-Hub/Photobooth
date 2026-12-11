@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
 from ...core import backgrounds, challenges
 from ...core.models import AUXILIARY_MODELS
 from ...core.guests import Guest, GuestListError, load_guests
+from ...core.guest_directory import event_guests
 from ..scale import px
 from ..widgets.big_button import BigButton
 from ..widgets.dance_pose import DancePoseWidget, generate_pose_sequence
@@ -304,11 +305,11 @@ class ChallengeScreen(BaseScreen):
         )
         if missing_body_model:
             self._availability.setText(
-                "Modèle de segmentation corporelle requis pour cet effet. Prépare-le avant la soirée avec : "
+                "Modèle de segmentation corporelle requis pour cet effet. Prépare-le avant l’événement avec : "
                 "python tools\\telecharger_modele.py corps")
         elif missing_accessory_model:
             self._availability.setText(
-                "Modèles de pose et de main requis pour cet effet. Prépare-les avant la soirée avec : "
+                "Modèles de pose et de main requis pour cet effet. Prépare-les avant l’événement avec : "
                 "python tools\\telecharger_modele.py pose main")
         extras = []
         if challenge.mask:
@@ -342,7 +343,9 @@ class ChallengeScreen(BaseScreen):
         self._wheel_guests = []
         self._wheel_error = ""
         try:
-            guests = load_guests(self.config.fichier_invites)
+            active = self.nav.events.active_event() if getattr(self.nav, "events", None) else None
+            guests = (event_guests(self.config, self.nav.events, active.id if active else "")
+                      if getattr(self.nav, "events", None) else load_guests(self.config.fichier_invites))
         except GuestListError as exc:
             self._wheel_error = exc.args[0]
             log.error("Impossible de charger la liste pour la roue des invités : %s",

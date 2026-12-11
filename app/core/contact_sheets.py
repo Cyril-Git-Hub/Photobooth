@@ -1,4 +1,4 @@
-"""Génération de planches PNG à partir des photos d'une soirée et d'un invité."""
+"""Génération de planches PNG à partir des photos d'un événement et d'un invité."""
 from __future__ import annotations
 
 import hashlib

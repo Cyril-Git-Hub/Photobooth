@@ -6,7 +6,9 @@ rapide de la pose prise), assemblées en bande verticale à la fin.
 from __future__ import annotations
 
 import logging
+import threading
 import time
+import uuid
 from enum import Enum, auto
 from pathlib import Path
 
@@ -27,7 +29,7 @@ from ...core import (
 from ...core.challenge_stamp import stamp_challenge_reference, stamp_challenge_title
 from ...core.fight_background import customize_fight_background
 from ...core.wanted_poster import stamp_wanted_poster
-from ...core.compositor import SceneRenderer, crop_to_portrait
+from ...core.compositor import SceneRenderer, crop_to_landscape, crop_to_portrait
 from ...core.qt_image import bgr_to_qimage
 from ...core.segmentation import RVM_MODEL_FILENAME, RvmMattingSegmenter, SegmentationError
 from ...core.webcam import shrink
@@ -35,7 +37,9 @@ from ...paths import resource_path
 from ..widgets.big_button import BigButton
 from ..widgets.dance_pose import stamp_dance_pose
 from ..widgets.preview_widget import PreviewWidget
+from ..widgets.countdown_overlay import countdown_text
 from .base import BaseScreen
+from ..widgets.smartphone_zoom import SmartphoneZoom
 from ..scale import px
 
 log = logging.getLogger(__name__)
@@ -57,23 +61,64 @@ class _PhotoRenderSignals(QObject):
     finished = pyqtSignal(int, object, object)
 
 
+class _NativePhotoSignals(QObject):
+    finished = pyqtSignal(int, object, object)
+
+
+class _NativePhotoTask(QRunnable):
+    """Prépare la photo haute résolution sans bloquer l'interface tactile."""
+
+    def __init__(self, job_id, frame, mirror, orientation, renderer, overlay, signals, cancelled):
+        super().__init__()
+        self.job_id, self.frame, self.mirror = job_id, frame, mirror
+        self.orientation, self.renderer, self.signals = orientation, renderer, signals
+        self.overlay = overlay
+        self.cancelled = cancelled
+
+    def run(self):
+        try:
+            if self.cancelled.is_set():
+                return
+            frame = self.frame
+            if self.orientation != "portrait":
+                frame = crop_to_landscape(frame)
+            if self.mirror:
+                frame = cv2.flip(frame, 1)
+            source = crop_to_portrait(frame) if self.orientation == "portrait" else frame
+            result = self.renderer.render_photo(frame) if self.renderer is not None else source
+            if self.cancelled.is_set():
+                return
+            if self.overlay is not None:
+                result = frames.apply_frame(result, self.overlay)
+            if not self.cancelled.is_set():
+                self.signals.finished.emit(self.job_id, (result, frame, source), None)
+        except Exception as exc:
+            if self.cancelled.is_set():
+                return
+            log.exception("Traitement de la photo smartphone impossible")
+            self.signals.finished.emit(self.job_id, None, str(exc))
+
+
 class _PhotoRenderTask(QRunnable):
     """Détoure toutes les images capturées hors du fil de l'interface."""
 
     def __init__(self, job_id: int, renderer: SceneRenderer, frames: list[np.ndarray],
                  signals: _PhotoRenderSignals,
-                 matting_model_path: Path, downsample_ratio: float) -> None:
+                 matting_model_path: Path, downsample_ratio: float, cancelled: threading.Event) -> None:
         super().__init__()
         self._job_id = job_id
         self._renderer = renderer
-        self._frames = frames
+        self._frames = tuple(frames)
         self._signals = signals
         self._matting_model_path = matting_model_path
         self._downsample_ratio = downsample_ratio
+        self._cancelled = cancelled
 
     def run(self) -> None:
         started = time.perf_counter()
         try:
+            if self._cancelled.is_set():
+                return
             log.info("Post-traitement RVM de %d image(s) caméra figée(s) en %dx%d (ratio %.2f)",
                      len(self._frames), self._frames[0].shape[1], self._frames[0].shape[0],
                      self._downsample_ratio)
@@ -82,16 +127,24 @@ class _PhotoRenderTask(QRunnable):
             try:
                 results = []
                 for frame in self._frames:
+                    if self._cancelled.is_set():
+                        return
                     alpha = matting.segment(frame)
+                    if self._cancelled.is_set():
+                        return
                     log.info("Alpha RVM : %.1f%% de pixels conservés",
                              float(np.mean(alpha > 0.5)) * 100)
                     results.append(self._renderer.render_photo(frame, alpha))
             finally:
                 matting.close()
+            if self._cancelled.is_set():
+                return
             self._signals.finished.emit(self._job_id, results, None)
             log.info("Post-traitement RVM terminé en %.0f ms",
                      (time.perf_counter() - started) * 1000)
         except Exception as exc:
+            if self._cancelled.is_set():
+                return
             log.exception("Détourage final en échec")
             self._signals.finished.emit(self._job_id, None, str(exc))
 
@@ -109,10 +162,12 @@ class CaptureScreen(BaseScreen):
     def __init__(self, nav) -> None:
         super().__init__(nav)
         self._state = State.STARTING
+        self._camera_connection_error = False
         self._active = False
         self._remaining = 0
         self._total = 1                                 # nombre de poses de la séquence en cours
         self._poses: list[np.ndarray] = []              # poses déjà prises (images finales, décor inclus)
+        self._original_jpegs: list[bytes] = []           # JPEG natifs Android, conservés en plus du rendu
         self._error_text = ""
         self._renderer: SceneRenderer | None = None
         self._last_source_frame: np.ndarray | None = None
@@ -120,9 +175,17 @@ class CaptureScreen(BaseScreen):
         self._development_sources: list[np.ndarray] = []
         self._development_effect_sources: list[np.ndarray] = []
         self._photo_render_job_id = 0
+        self._photo_render_cancel = threading.Event()
         self._photo_development_started_at = 0.0
         self._photo_render_signals = _PhotoRenderSignals(self)
         self._photo_render_signals.finished.connect(self._on_photo_rendered)
+        self._native_photo_job_id = 0
+        self._native_photo_cancel = threading.Event()
+        self._native_photo_request_id = None
+        self._capture_generation = 0
+        self._phone_sequence_id = None
+        self._native_photo_signals = _NativePhotoSignals(self)
+        self._native_photo_signals.finished.connect(self._on_native_photo_processed)
         self._background_cache: tuple | None = None   # (chemin, image) : évite de relire le décor à chaque reprise
         self._frame_overlay: np.ndarray | None = None
         self._frame_gallery_open = False
@@ -136,6 +199,7 @@ class CaptureScreen(BaseScreen):
         self._body_cutout_processor: body_cutouts.BodyCutoutRenderer | None = None
         self._body_mask_debug_mode = 0
         self._dance_auto_started = False
+        self._controls_before_busy = None
 
         self._preview = PreviewWidget()
         self._development_animation = QLabel()
@@ -221,11 +285,14 @@ class CaptureScreen(BaseScreen):
         self._body_mask_option.clicked.connect(self._cycle_body_mask_debug)
         self._action = BigButton("Prendre la photo", "notListed")
         self._action.clicked.connect(lambda: self._on_action())
+        self._zoom_controls = SmartphoneZoom(nav.camera)
+        self._zoom_controls.busy_changed.connect(self._on_zoom_busy)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(px(30), px(30), px(30), px(30))
         layout.setSpacing(px(16))
         layout.addWidget(self._development_view, 1)
+        layout.addWidget(self._zoom_controls)
         layout.addWidget(self._frame_panel)
         layout.addWidget(self._mask_panel)
         layout.addWidget(self._status)
@@ -246,6 +313,9 @@ class CaptureScreen(BaseScreen):
 
         nav.camera.preview_ready.connect(self._on_preview)
         nav.camera.failed.connect(self._on_camera_failed)
+        nav.camera.recovered.connect(self._on_camera_recovered)
+        nav.camera.photo_captured.connect(self._on_native_photo_captured)
+        nav.camera.photo_failed.connect(self._on_native_photo_failed)
 
     @property
     def allow_inactivity_reset(self) -> bool:
@@ -256,10 +326,25 @@ class CaptureScreen(BaseScreen):
 
     def on_enter(self) -> None:
         self._active = True
+        getattr(self.nav.camera, "show_phone_cue", lambda _cue: None)("look")
+        self._zoom_controls.begin()
         self._begin()
 
     def on_leave(self) -> None:
+        CaptureScreen._end_phone_sequence(self)
         self._active = False
+        self._photo_render_cancel.set()
+        self._native_photo_cancel.set()
+        self._capture_generation += 1
+        self._photo_render_job_id += 1
+        if self._native_photo_request_id:
+            getattr(self.nav.camera, "cancel_native_photo", lambda _id: None)(self._native_photo_request_id)
+        self._native_photo_request_id = None
+        self._native_photo_job_id += 1
+        self._restore_capture_controls()
+        self._back.show()
+        getattr(self.nav.camera, "show_phone_cue", lambda _cue: None)("idle")
+        self._zoom_controls.end()
         self._frame_gallery_open = self._mask_gallery_open = False
         self._frame_panel.hide()
         self._mask_panel.hide()
@@ -270,6 +355,7 @@ class CaptureScreen(BaseScreen):
         self.nav.capture_display.clear_countdown()
         self._timer.stop()
         self._poses = []
+        self._original_jpegs = []
         self._frame_overlay = None
         self._body_mask_debug_mode = 0
         self._body_mask_option.setText("Diagnostic : aucun")
@@ -291,6 +377,7 @@ class CaptureScreen(BaseScreen):
     def _begin(self) -> None:
         """Prépare le décor puis démarre (ou reprend) l'aperçu. Appelé à l'arrivée et par « Réessayer »."""
         self._poses = []
+        self._original_jpegs = []
         self._dance_auto_started = False
         reference = (QImage.fromData(self.session.challenge_reference_png, "PNG")
                      if self.session.challenge_reference_png else None)
@@ -518,11 +605,13 @@ class CaptureScreen(BaseScreen):
         frame_overlay = self._frame_overlay if self.session.frame_mode else None
         mask_processor = self._mask_processor
         if (not is_wanted and scene_processor is None and frame_overlay is None and mask_processor is None
-                and self.session.photo_orientation != "portrait"):
+                and self.session.photo_orientation != "portrait" and not self.nav.camera.uses_smartphone):
             self.nav.camera.set_preview_processor(None)
             return
 
         def process(frame: np.ndarray) -> np.ndarray:
+            if self.nav.camera.uses_smartphone and self.session.photo_orientation != "portrait":
+                frame = crop_to_landscape(frame)
             if is_wanted:
                 return stamp_wanted_poster(
                     frame, self.session.wanted_accusation, self.session.wanted_bounty)
@@ -572,9 +661,9 @@ class CaptureScreen(BaseScreen):
 
     def _ready_status_text(self) -> str:
         if self.session.before_after_stage == "before":
-            return "Fais ta photo de début de soirée et reviens en faire une autre en fin de soirée avant de partir."
+            return "Fais ta photo de début d’événement et reviens en faire une autre en fin d’événement avant de partir."
         if self.session.before_after_stage == "after":
-            return "Fais ta photo de fin de soirée avant de partir : elle sera gardée avec ta photo de début."
+            return "Fais ta photo de fin d’événement avant de partir : elle sera gardée avec ta photo de début."
         planned = self._planned_poses()
         message = ("Place-toi et prends la photo !" if self.session.frame_mode else
                    f"Prépare-toi : {planned} images pour ton GIF animé !" if self.session.photo_format == "gif" else
@@ -673,6 +762,9 @@ class CaptureScreen(BaseScreen):
         return True
 
     def _go_back(self) -> None:
+        if self._state in (State.COUNTING, State.POSE_REVIEW, State.SAVING) and self.session.challenge_type != "dance":
+            self._cancel_capture()
+            return
         if self.session.before_after_stage:
             self.nav.go_to("format_select")
         elif self.session.challenge_id:
@@ -684,6 +776,33 @@ class CaptureScreen(BaseScreen):
         else:
             self.nav.go_back()
 
+    def _cancel_capture(self) -> None:
+        CaptureScreen._end_phone_sequence(self)
+        self._photo_render_cancel.set()
+        self._native_photo_cancel.set()
+        self._capture_generation += 1
+        self._native_photo_job_id += 1
+        self._photo_render_job_id += 1
+        if self._native_photo_request_id:
+            getattr(self.nav.camera, "cancel_native_photo", lambda _id: None)(self._native_photo_request_id)
+        self._native_photo_request_id = None
+        self._timer.stop()
+        self.nav.capture_display.clear_countdown()
+        self._preview.overlay.clear()
+        self._preview.set_dance_pose(None)
+        if self._development_movie is not None:
+            self._development_movie.stop()
+        self._development_view_stack.setCurrentWidget(self._preview)
+        self._poses = []
+        self._original_jpegs = []
+        self._development_sources = []
+        self._development_effect_sources = []
+        self._last_source_frame = None
+        self._last_development_source = None
+        getattr(self.nav.camera, "show_phone_cue", lambda _cue: None)("look")
+        self.nav.camera.set_preview_enabled(True)
+        self._set_state(State.READY if self.nav.camera.has_frame() else State.STARTING)
+
     def _load_background(self, path):
         if self._background_cache is not None and self._background_cache[0] == path:
             return self._background_cache[1]
@@ -693,13 +812,38 @@ class CaptureScreen(BaseScreen):
 
     # ---------- états ----------
 
+    def _restore_capture_controls(self) -> None:
+        if self._controls_before_busy is None:
+            return
+        for control, visible, retain in self._controls_before_busy:
+            policy = control.sizePolicy()
+            policy.setRetainSizeWhenHidden(retain)
+            control.setSizePolicy(policy)
+            control.setVisible(visible)
+        self._controls_before_busy = None
+
     def _set_state(self, state: State) -> None:
         self._state = state
         busy = state in (State.COUNTING, State.POSE_REVIEW, State.SAVING)
         planned = self._planned_poses()
         can_cancel_dance = self.session.challenge_type == "dance"
-        self._back.setEnabled(not busy or can_cancel_dance)
-        self._back.setText("Annuler le défi" if can_cancel_dance else "Retour")
+        if busy and self._controls_before_busy is None:
+            controls = [self._frame_option, self._mask_option, self._frame_panel,
+                        self._mask_panel, self._body_mask_option, self._action, self._zoom_controls]
+            self._controls_before_busy = []
+            for control in controls:
+                visible = not control.isHidden()
+                policy = control.sizePolicy()
+                retain = policy.retainSizeWhenHidden()
+                self._controls_before_busy.append((control, visible, retain))
+                if visible:
+                    policy.setRetainSizeWhenHidden(True)
+                    control.setSizePolicy(policy)
+                    control.hide()
+        elif not busy and self._controls_before_busy is not None:
+            self._restore_capture_controls()
+        self._back.setEnabled(True)
+        self._back.setText("Annuler le défi" if can_cancel_dance else "Annuler la prise" if busy else "Retour")
         self._frame_option.setEnabled(not busy)
         self._mask_option.setEnabled(not busy)
         for button in self._frame_buttons.values():
@@ -710,7 +854,11 @@ class CaptureScreen(BaseScreen):
             button.setEnabled(not busy)
         frame_ready = not self.session.frame_mode or self._frame_overlay is not None
         self._action.setEnabled(state in (State.READY, State.ERROR) and frame_ready)
-        self._action.setVisible(self.session.challenge_type != "dance" or state is State.ERROR)
+        if hasattr(self, "_zoom_controls"):
+            self._zoom_controls.set_available(state is State.READY)
+            if self._zoom_controls.busy:
+                self._action.setEnabled(False)
+        self._action.setVisible(not busy and (self.session.challenge_type != "dance" or state is State.ERROR))
         if self.session.challenge_type == "dance" or self.session.before_after_stage:
             self._frame_option.hide()
             self._mask_option.hide()
@@ -740,9 +888,13 @@ class CaptureScreen(BaseScreen):
         return self.config.nb_poses if self.session.photo_format == "strip" and self.config.nb_poses >= 2 else 1
 
     def _fail(self, text: str) -> None:
+        CaptureScreen._end_phone_sequence(self)
+        getattr(self.nav.camera, "show_phone_cue", lambda _cue: None)("look")
+        self._camera_connection_error = False
         self._timer.stop()
         self.nav.capture_display.clear_countdown()
         self._poses = []
+        self._original_jpegs = []
         self._preview.overlay.clear()
         self._preview.set_dance_pose(None)
         self._error_text = text
@@ -751,8 +903,10 @@ class CaptureScreen(BaseScreen):
     # ---------- caméra ----------
 
     def _on_preview(self, image: QImage) -> None:
+        if not self._active:
+            return
         try:
-            if not self._active or self._state is State.POSE_REVIEW:   # la pose prise reste affichée
+            if self._state is State.POSE_REVIEW:   # la pose prise reste affichée
                 return
             self._preview.set_image(image)
             if self._state is State.STARTING:
@@ -764,21 +918,50 @@ class CaptureScreen(BaseScreen):
 
     def _on_camera_failed(self, message: str) -> None:
         log.error("Caméra en échec : %s", message)
+        if (self.nav.camera.uses_smartphone
+                and self._state in (State.SAVING, State.POSE_REVIEW)):
+            # Native photo delivery and local processing report their own errors.
+            # An interrupted framing stream must not discard received poses.
+            return
         if self._active:
             self._fail(message)
+            self._camera_connection_error = True
+
+    def _on_camera_recovered(self) -> None:
+        if (self._active and self._state is State.ERROR
+                and self._camera_connection_error):
+            self._camera_connection_error = False
+            self._error_text = ""
+            self._set_state(State.READY)
 
     # ---------- actions ----------
 
+    def _on_zoom_busy(self, busy: bool) -> None:
+        if not self._active:
+            return
+        frame_ready = not self.session.frame_mode or self._frame_overlay is not None
+        self._action.setEnabled(not busy and self._state in (State.READY, State.ERROR) and frame_ready)
+
     def _on_action(self) -> None:
+        if self._zoom_controls.busy:
+            return
         if self._state is State.READY:
             self._start_sequence()
         elif self._state is State.ERROR:
             self._begin()   # recharge le décor si besoin, relance la caméra si elle est perdue
 
     def _start_sequence(self) -> None:
-        if not self._active:
+        if not self._active or self._state is not State.READY:
             return
+        if self._zoom_controls.busy:
+            QTimer.singleShot(100, self._start_sequence)
+            return
+        self._capture_generation += 1
         self._total = self._planned_poses()
+        CaptureScreen._end_phone_sequence(self)
+        if (getattr(self.nav.camera, "uses_smartphone", False) is True and self._total > 1
+                and self.session.photo_format in ("strip", "gif")):
+            self._phone_sequence_id = uuid.uuid4().hex
         self._poses = []
         self._last_development_source = None
         self._development_sources = []
@@ -805,24 +988,31 @@ class CaptureScreen(BaseScreen):
         else:
             self._preview.set_dance_pose(None)
             self.nav.capture_display.set_dance_pose(None)
-        self._preview.overlay.show_number(str(self._remaining))
-        self.nav.capture_display.set_countdown(str(self._remaining))
+        text = countdown_text(self._remaining)
+        self._preview.overlay.show_number(text)
+        self.nav.capture_display.set_countdown(text)
+        if self._remaining <= 9:
+            getattr(self.nav.camera, "show_phone_cue", lambda _cue: None)("capture" if self._remaining == 1 else str(self._remaining))
         self._timer.start()
 
     def _tick(self) -> None:
         self._remaining -= 1
         if self._remaining > 0:
             self.nav.sounds.play("countdown")
-            self._preview.overlay.show_number(str(self._remaining))
-            self.nav.capture_display.set_countdown(str(self._remaining))
+            text = countdown_text(self._remaining)
+            self._preview.overlay.show_number(text)
+            self.nav.capture_display.set_countdown(text)
+            if self._remaining <= 9:
+                getattr(self.nav.camera, "show_phone_cue", lambda _cue: None)("capture" if self._remaining == 1 else str(self._remaining))
         else:
             self._timer.stop()
             self.nav.capture_display.clear_countdown()
             self._capture_pose()
 
-    def _grab_final_frame(self) -> np.ndarray | None:
+    def _grab_final_frame(self, frame: np.ndarray | None = None) -> np.ndarray | None:
         """Image finale de la pose (miroir et décor appliqués) ; None si la prise a échoué (erreur déjà affichée)."""
-        frame = self.nav.camera.grab_frame()
+        if frame is None:
+            frame = self.nav.camera.grab_frame()
         if frame is None:
             self._fail(NO_FRAME_ERROR)
             return None
@@ -898,7 +1088,11 @@ class CaptureScreen(BaseScreen):
         return frame
 
     def _start_photo_development(self) -> None:
+        CaptureScreen._end_phone_sequence(self)
+        getattr(self.nav.camera, "show_phone_cue", lambda _cue: None)("processing")
         renderer = self._renderer
+        self._photo_render_cancel.set()
+        self._photo_render_cancel = threading.Event()
         self._photo_render_job_id += 1
         job_id = self._photo_render_job_id
         self._photo_development_started_at = time.monotonic()
@@ -936,7 +1130,7 @@ class CaptureScreen(BaseScreen):
         ratio = 0.4 if count == 1 else (0.25 if count <= 8 else 0.1)
         QThreadPool.globalInstance().start(
             _PhotoRenderTask(job_id, renderer, self._development_sources,
-                             self._photo_render_signals, matting_path, ratio))
+                             self._photo_render_signals, matting_path, ratio, self._photo_render_cancel))
         QTimer.singleShot(
             PHOTO_DEVELOPMENT_TIMEOUT_MS,
             lambda current=job_id: self._photo_development_timeout(current),
@@ -961,7 +1155,8 @@ class CaptureScreen(BaseScreen):
         if remaining_ms > 0:
             QTimer.singleShot(
                 round(remaining_ms),
-                lambda results=frames, failure=error: self._finish_photo_render(results, failure),
+                lambda results=frames, failure=error, generation=self._capture_generation:
+                    self._finish_photo_render(results, failure) if generation == self._capture_generation else None,
             )
             return
         self._finish_photo_render(frames, error)
@@ -994,6 +1189,7 @@ class CaptureScreen(BaseScreen):
             return
         log.warning("D\u00e9tourage final au-del\u00e0 de %d ms : rendus de prise conserv\u00e9s",
                     PHOTO_DEVELOPMENT_TIMEOUT_MS)
+        self._photo_render_cancel.set()
         self._photo_render_job_id += 1
         if self._development_movie is not None:
             self._development_movie.stop()
@@ -1006,9 +1202,12 @@ class CaptureScreen(BaseScreen):
     def _continue_capture(self, frame: np.ndarray) -> None:
         self._poses.append(frame)
         if len(self._poses) < self._total:
+            self.nav.camera.set_preview_enabled(True)
             if self.session.photo_format == "gif" and self.session.gif_capture_mode == "burst":
                 self._status.setText(f"Image {len(self._poses)}/{self._total}\u2026")
-                QTimer.singleShot(self.config.gif_intervalle_rafale_ms, self._capture_burst_frame)
+                generation = self._capture_generation
+                QTimer.singleShot(self.config.gif_intervalle_rafale_ms,
+                                  lambda: self._capture_burst_frame() if generation == self._capture_generation else None)
             else:
                 self._show_pose(frame)
         else:
@@ -1016,11 +1215,21 @@ class CaptureScreen(BaseScreen):
 
     def _capture_pose(self) -> None:
         self._set_state(State.SAVING)
+        self.nav.camera.set_preview_enabled(False)
         self.nav.capture_display.clear_countdown()
         self.nav.sounds.play("shutter")
         self._preview.overlay.clear()
         self._preview.set_dance_pose(None)
         self._preview.overlay.flash()
+        if self.nav.camera.uses_smartphone:
+            self._native_photo_request_id = uuid.uuid4().hex
+            sequence_id = getattr(self, "_phone_sequence_id", None)
+            sequence_capture = getattr(self.nav.camera, "request_sequence_photo", None)
+            if sequence_id and callable(sequence_capture):
+                sequence_capture(self._native_photo_request_id, sequence_id, len(self._poses) + 1 >= self._total)
+            else:
+                self.nav.camera.request_native_photo(self._native_photo_request_id)
+            return
         frame = self._grab_final_frame()
         if frame is None:
             return
@@ -1030,16 +1239,64 @@ class CaptureScreen(BaseScreen):
             self._development_effect_sources.append(self._last_source_frame.copy())
         self._continue_capture(frame)
 
+    def _on_native_photo_captured(self, request_id: str, frame: np.ndarray, jpeg: bytes) -> None:
+        if request_id != self._native_photo_request_id or not self._active or self._state is not State.SAVING:
+            return
+        self._native_photo_request_id = None
+        self._original_jpegs.append(jpeg)
+        getattr(self.nav.camera, "show_phone_cue", lambda _cue: None)("processing")
+        if self._mask_processor is None and self.session.challenge_accessory is None:
+            self._native_photo_job_id += 1
+            self._native_photo_cancel.set()
+            self._native_photo_cancel = threading.Event()
+            QThreadPool.globalInstance().start(_NativePhotoTask(
+                self._native_photo_job_id, frame, self.config.miroir,
+                self.session.photo_orientation, self._renderer,
+                self._frame_overlay if self.session.frame_mode else None, self._native_photo_signals,
+                self._native_photo_cancel))
+            return
+        if self.session.photo_orientation != "portrait":
+            frame = crop_to_landscape(frame)
+        frame = self._grab_final_frame(frame)
+        if frame is None:
+            return
+        if (self._renderer is not None and self._last_development_source is not None
+                and self._last_source_frame is not None):
+            self._development_sources.append(self._last_development_source.copy())
+            self._development_effect_sources.append(self._last_source_frame.copy())
+        self._continue_capture(frame)
+
+    def _on_native_photo_processed(self, job_id: int, result, error) -> None:
+        if job_id != self._native_photo_job_id or not self._active or self._state is not State.SAVING:
+            return
+        if error is not None or result is None:
+            self._fail(PROCESS_ERROR)
+            return
+        frame, development_source, source = result
+        self._last_development_source = development_source
+        self._last_source_frame = source
+        if self._renderer is not None:
+            self._development_sources.append(development_source)
+            self._development_effect_sources.append(source)
+        self._continue_capture(frame)
+
+    def _on_native_photo_failed(self, request_id: str, message: str) -> None:
+        if request_id == self._native_photo_request_id and self._active and self._state is State.SAVING:
+            self._native_photo_request_id = None
+            self._fail(f"La capture sur le smartphone a échoué.\n{message}")
+
     def _capture_burst_frame(self) -> None:
         if self._active and self._state is State.SAVING:
             self._capture_pose()
 
     def _show_pose(self, frame: np.ndarray) -> None:
         """Photomaton : la pose qui vient d'être prise reste affichée un instant, puis le décompte reprend."""
+        getattr(self.nav.camera, "show_phone_cue", lambda _cue: None)("look")
         self._set_state(State.POSE_REVIEW)
         self._preview.set_image(bgr_to_qimage(shrink(frame, self.config.apercu_largeur)))
         self._status.setText(f"Pose {len(self._poses)}/{self._total} enregistrée ! Change de position…")
-        QTimer.singleShot(POSE_REVIEW_MS, self._next_pose)
+        generation = self._capture_generation
+        QTimer.singleShot(POSE_REVIEW_MS, lambda: self._next_pose() if generation == self._capture_generation else None)
 
     def _next_pose(self) -> None:
         if self._active and self._state is State.POSE_REVIEW:
@@ -1106,14 +1363,27 @@ class CaptureScreen(BaseScreen):
                 self.session.photo_source_frame = None
                 self.session.photo_style = "original"
                 self.session.photo_style_person_only = False
+            storage.save_original_jpegs(path, self._original_jpegs)
+            getattr(self.nav.camera, "acknowledge_native_photos", lambda _photos: None)(self._original_jpegs)
         except (OSError, ValueError, cv2.error):
             log.exception("Échec de l'enregistrement de la photo")
             self._fail(SAVE_ERROR)
             return
         self._poses = []
+        self._original_jpegs = []
         self._development_effect_sources.clear()
-        QTimer.singleShot(FLASH_PAUSE_MS, self._finish)
+        self._back.hide()
+        generation = self._capture_generation
+        QTimer.singleShot(FLASH_PAUSE_MS,
+                          lambda: self._finish() if generation == self._capture_generation else None)
 
     def _finish(self) -> None:
+        CaptureScreen._end_phone_sequence(self)
         if self._active and self._state is State.SAVING:
             self.nav.go_next()
+
+    def _end_phone_sequence(self) -> None:
+        sequence_id = getattr(self, "_phone_sequence_id", None)
+        self._phone_sequence_id = None
+        if sequence_id:
+            getattr(self.nav.camera, "end_native_photo_sequence", lambda _id: None)(sequence_id)

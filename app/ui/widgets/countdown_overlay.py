@@ -2,8 +2,22 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, QVariantAnimation
-from PyQt6.QtGui import QColor, QFont, QPainter
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter
 from PyQt6.QtWidgets import QWidget
+
+
+def countdown_text(value: int) -> str:
+    """Le dernier temps du décompte est une invitation, sur tous les écrans."""
+    return "Souriez !" if value == 1 else str(value)
+
+
+def fit_countdown_font(font: QFont, text: str, width: int) -> QFont:
+    """Adapte les messages longs à la largeur sans modifier la taille des chiffres."""
+    metrics = QFontMetrics(font)
+    text_width = metrics.horizontalAdvance(text)
+    if text_width > max(1, width - 24):
+        font.setPixelSize(max(1, int(font.pixelSize() * max(1, width - 24) / text_width)))
+    return font
 
 
 class CountdownOverlay(QWidget):
@@ -62,6 +76,7 @@ class CountdownOverlay(QWidget):
             font = QFont(self.font())
             font.setBold(True)
             font.setPixelSize(max(40, int(self.height() * 0.55 * (0.8 + 0.2 * self._pulse))))
+            font = fit_countdown_font(font, self._text, self.width())
             painter.setFont(font)
             alpha = int(255 * (0.35 + 0.65 * self._pulse))
             flags = Qt.AlignmentFlag.AlignCenter.value

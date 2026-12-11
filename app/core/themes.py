@@ -13,6 +13,29 @@ from ..config import Config
 
 log = logging.getLogger(__name__)
 _COLOR = re.compile(r"#[0-9a-fA-F]{6}\Z")
+
+
+def installed_themes(config: Config) -> list[dict]:
+    """Existing local themes only; expose identifiers and display names, never paths."""
+    result = []
+    if not config.dossier_themes.is_dir():
+        return result
+    for folder in config.dossier_themes.iterdir():
+        if (not re.fullmatch(r"[A-Za-z0-9_-]+", folder.name) or not folder.is_dir()
+                or folder.is_symlink() or folder.resolve().parent != config.dossier_themes.resolve()):
+            continue
+        manifest = folder / "theme.ini"
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            if not manifest.is_file() or manifest.stat().st_size > 65536:
+                continue
+            with manifest.open(encoding="utf-8-sig") as stream:
+                parser.read_file(stream)
+            name = parser.get("theme", "nom", fallback=folder.name).strip() or folder.name
+            result.append({"id": folder.name, "name": name[:120]})
+        except (OSError, configparser.Error, UnicodeError):
+            continue
+    return sorted(result, key=lambda item: item["name"].casefold())
 _DEFAULT_COLORS = {
     "background": "#14122b", "text": "#f4f1ff", "accent": "#ffd166", "muted": "#b8b2d9",
     "summary": "#8f89b5", "primary": "#ff4d8d", "primary_pressed": "#d93a75",
@@ -128,7 +151,7 @@ def load_theme(config: Config) -> Theme:
         guestbook_invitation_title=value("textes", "livre_or_accroche", "🎬 À VOUS DE JOUER !"),
         guestbook_invitation=value("textes", "livre_or_message", "Laissez votre réplique !\\nPrenez la caméra, faites passer un message, racontez une anecdote ou souhaitez le meilleur. Le clap est lancé pour 15 secondes !").replace("\\n", "\n"),
         screensaver_message=value("textes", "veille_message", "Touchez pour commencer"),
-        slideshow_message=value("textes", "diaporama_message", "Les photos de la soirée apparaîtront ici !"),
+        slideshow_message=value("textes", "diaporama_message", "Les photos de l’événement apparaîtront ici !"),
         mail_sender=value("mail", "nom_expediteur", "Photobooth"),
         mail_subject=value("mail", "objet", "Ta photo du photobooth est prête !"),
         mail_body=value("mail", "message", "{salutation}\\n\\nTa photo du photobooth est en pièce jointe.\\n\\nÀ très vite !").replace("\\n", "\n"),

@@ -14,5 +14,6 @@ google-auth-oauthlib
 qrcode[pil]
 sounddevice
 av
+cryptography
 
 # PyInstaller reste réservé à la construction de l'exécutable (construire.bat s'en charge).

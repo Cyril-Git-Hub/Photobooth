@@ -25,7 +25,8 @@ class PreviewWidget(QWidget):
         self._reference = QLabel(self)
         self._reference_source: QPixmap | None = None
         self._reference.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._reference.setStyleSheet("background: rgba(18, 16, 42, 220); border: 3px solid #ffc44d; padding: 5px;")
+        self._reference.setStyleSheet(
+            f"background: rgba(18, 16, 42, 220); border: {px(3)}px solid #ffc44d; padding: {px(5)}px;")
         self._reference.hide()
 
     def set_reference_image(self, image: QImage | None, colors: dict[str, str] | None = None) -> None:
@@ -40,7 +41,7 @@ class PreviewWidget(QWidget):
         panel = palette.get("challenge_panel", "#12102a")
         border = palette.get("reference_border", "#ffc44d")
         self._reference.setStyleSheet(
-            f"background-color: {panel}; border: 3px solid {border}; padding: 5px;"
+            f"background-color: {panel}; border: {px(3)}px solid {border}; padding: {px(5)}px;"
         )
         self._reference.show()
         self._position_reference()

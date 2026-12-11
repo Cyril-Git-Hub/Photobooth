@@ -20,6 +20,9 @@ from ..core.mail_service import MailService
 from ..core.status import build_badge
 from ..core.segmentation import Segmenter, SegmentationError, create_segmenter, segmenter_key
 from ..core.sounds import SoundManager
+from ..core.admin_settings import AdminSettingsService
+from ..core.admin_server import AdminServer
+from ..core.admin_library import AdminLibrary
 from ..session import Session
 from . import scale
 from .admin_dialog import open_admin_dialog
@@ -52,6 +55,21 @@ class MainWindow(QMainWindow):
         self.theme = getattr(config, "active_theme", None)
         self.sounds = SoundManager(config, self)
         self.events = EventStore(config)
+        self.admin_settings = AdminSettingsService(
+            config, self.sounds.update_settings, self.events, self._mobile_event_changes_allowed,
+            self._mobile_service_status, self._apply_mobile_features,
+            segmentation_applier=self.close_segmenter,
+            segmentation_changes_allowed=lambda: self._mobile_event_changes_allowed() and not self.camera.is_active(),
+            camera_source_reader=lambda: self.camera.source,
+            retry_services=self._retry_mobile_services, screen_reader=self._mobile_screens,
+            theme_applier=self._apply_event_theme)
+        self.owner_admin = AdminServer(AdminLibrary(config, self.events))
+        self._local_admin_open = False
+        self._owner_admin_timer = QTimer(self)
+        self._owner_admin_timer.setInterval(40)
+        self._owner_admin_timer.timeout.connect(
+            lambda: self.owner_admin.drain(self.admin_settings, self._local_admin_open))
+        self._owner_admin_timer.start()
         self.session = Session()
         self.current_name = ""
         self._admin_taps: list[float] = []
@@ -122,6 +140,7 @@ class MainWindow(QMainWindow):
 
         QApplication.instance().installEventFilter(self)
         QApplication.instance().aboutToQuit.connect(self.camera.stop_camera)
+        QApplication.instance().aboutToQuit.connect(self.owner_admin.stop)
         QApplication.instance().aboutToQuit.connect(self.close_segmenter)
         QApplication.instance().aboutToQuit.connect(self.mail.stop)
         QApplication.instance().aboutToQuit.connect(self.backup.stop)
@@ -192,6 +211,11 @@ class MainWindow(QMainWindow):
         guestbook = self._screens.get("guestbook")
         if guestbook is not None and hasattr(guestbook, "apply_theme"):
             guestbook.apply_theme(self.theme)
+
+    def _apply_event_theme(self) -> None:
+        self.reload_theme()
+        self.mail.reload_settings()
+        self.slideshow.reload()
 
     def ensure_drive_service(self) -> bool:
         """Prépare le service QR lorsqu'il vient d'être activé dans l'administration."""
@@ -445,8 +469,44 @@ class MainWindow(QMainWindow):
         if self._badge.isVisible():
             self._badge.raise_()
 
+    def _apply_mobile_features(self, changed: set[str]) -> None:
+        if "mail" in changed:
+            self.mail.reload_settings()
+        if "backup" in changed:
+            self.backup.retry_now()
+        if "slideshow" in changed:
+            self.slideshow.reload()
+        self._refresh_badge()
+
+    def _mobile_service_status(self) -> dict:
+        mail = self.mail.stats()
+        backup = self.backup.stats()
+        return {
+            "mail": {"enabled": self.config.mail_actif, "configured": mail.configured,
+                     "online": mail.online, "pending": mail.pending, "sent": mail.sent, "failed": mail.failed},
+            "backup": {"enabled": backup.enabled, "pending": backup.pending,
+                       "copied": backup.copied, "hasError": bool(backup.last_error)},
+        }
+
+    def _retry_mobile_services(self) -> None:
+        self.mail.retry_now()
+        self.backup.retry_now()
+        self._refresh_badge()
+
+    @staticmethod
+    def _mobile_screens() -> list[dict]:
+        return [{"name": "auto", "label": "Automatique — écran principal Windows"}] + [
+            {"name": screen.name(), "label": f"{screen.name()} · {screen.geometry().width()} × {screen.geometry().height()}"}
+            for screen in QApplication.screens()]
+
+    def _mobile_event_changes_allowed(self) -> bool:
+        guestbook = getattr(self, "_screens", {}).get("guestbook")
+        return (getattr(self, "current_name", "") == "home"
+                and (guestbook is None or getattr(guestbook, "_pending_video", None) is None))
+
     def closeEvent(self, event) -> None:
         log.info("Fermeture du logiciel")
+        self.owner_admin.stop()
         guestbook = self._screens.get("guestbook")
         if guestbook is not None:
             guestbook.stop_and_wait()

@@ -1,4 +1,4 @@
-"""Chemins des photos Avant/Après rangées avec les photos de la soirée."""
+"""Chemins des photos Avant/Après rangées avec les photos de l’événement."""
 from datetime import datetime
 from pathlib import Path
 

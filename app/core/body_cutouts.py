@@ -266,7 +266,7 @@ class BodyCutoutRenderer:
         if not model_path.is_file():
             raise BodyCutoutError(
                 f"Modèle de segmentation corporelle absent : {model_path}. "
-                "Lance « python tools\\telecharger_modele.py corps » avant la soirée.")
+                "Lance « python tools\\telecharger_modele.py corps » avant l’événement.")
         if not parts or not parts <= BODY_CUTOUTS:
             raise ValueError(f"Parties du corps inconnues : {sorted(parts - BODY_CUTOUTS)}")
         try:

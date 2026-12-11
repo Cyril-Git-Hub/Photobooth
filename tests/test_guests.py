@@ -67,7 +67,7 @@ class GuestTests(unittest.TestCase):
         make_xlsx(self.path, [["Martin", "Léa", "lea@x.fr"], ["Dupont", "Camille", None]])
         with self.assertRaises(GuestListError) as ctx:
             load_guests(self.path)
-        self.assertIn("nom, prénom, mail", ctx.exception.args[0])
+        self.assertIn("nom, prénom, pseudo ou mail", ctx.exception.args[0])
 
     def test_fichier_absent(self):
         with self.assertRaises(GuestListError) as ctx:
@@ -85,7 +85,7 @@ class GuestTests(unittest.TestCase):
         with mock.patch("openpyxl.load_workbook", side_effect=PermissionError("verrouillé")):
             with self.assertRaises(GuestListError) as ctx:
                 load_guests(self.path)
-        self.assertIn("ouvert dans Excel", ctx.exception.args[0])
+        self.assertIn("ouvert dans un tableur", ctx.exception.args[0])
 
     def test_openpyxl_absent(self):
         import sys
@@ -130,7 +130,7 @@ class TemplateTests(unittest.TestCase):
             self.assertEqual(load_guests(path), [])                                       # titres reconnus, aucun invité
             from openpyxl import load_workbook
             sheet = load_workbook(path).active
-            self.assertEqual([c.value for c in sheet[1]], ["nom", "prénom", "pseudo", "mail"])
+            self.assertEqual([c.value for c in sheet[1]], ["nom", "prénom", "pseudo", "mail", "sexe"])
 
     def test_fichier_existant_jamais_ecrase(self):
         with tempfile.TemporaryDirectory() as tmp:

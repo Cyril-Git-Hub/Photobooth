@@ -106,6 +106,13 @@ class ProcessTests(BackupCase):
         self.assertEqual(self.service.process(), 0)
         self.assertFalse(self.service.stats().enabled)
 
+    def test_desactivation_explicite_ne_planifie_pas_les_nouvelles_photos(self):
+        self.config.sauvegarde_active = False
+        self.service.add([self.photo("2026-10-17/a.jpg")])
+        self.config.sauvegarde_active = True
+        self.assertEqual(self.service.process(), 0)
+        self.assertFalse((self.dest / "2026-10-17" / "a.jpg").exists())
+
     def test_activee_plus_tard_les_premieres_photos_sont_rattrapees(self):
         self.config.dossier_sauvegarde = None
         self.service.add([self.photo("2026-10-17/a.jpg")]); self.service.process()

@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import hmac
 import logging
+import queue
+import threading
 from datetime import datetime
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QScreen
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QGridLayout, QGroupBox, QHBoxLayout,
-    QHeaderView, QLabel, QListView, QMessageBox, QScrollArea, QSlider, QTabWidget, QTableWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QListView, QMessageBox, QScrollArea, QSlider, QTabWidget, QTableWidget,
     QScroller, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -20,6 +22,7 @@ from ..core.guests import Guest, GuestListError, load_guests, update_guest_email
 from ..core.keyboards import EMAIL_ROWS
 from ..core.text_buffer import TextBuffer
 from ..core.video_guestbook import delete_recordings, event_folder, list_recordings
+from ..core.admin_settings import AdminSettingsService, camera_admin_action
 from .files import open_folder
 from .green_screen_dialog import GreenScreenCalibrationDialog
 from .admin_auth import PatternDialog, PinDialog
@@ -45,7 +48,7 @@ def _configure_admin_combo(combo: QComboBox) -> None:
     view.setTextElideMode(Qt.TextElideMode.ElideRight)
     view.setStyleSheet(
         f"QListView {{ font-size: {px(18)}px; background: #201d40; color: #f4f1ff; outline: none; }}"
-        "QListView::item { padding: 0px; margin: 0px; }"
+        "QListView::item { padding: 0; margin: 0; }"
         "QListView::item:hover, QListView::item:selected { background: #3b3680; color: #ffd166; }"
     )
     combo.setView(view)
@@ -95,13 +98,20 @@ def open_admin_dialog(window: "MainWindow") -> None:
             return
         break
     log.info("Accès administrateur ouvert")
-    AdminDialog(window).exec()
+    window._local_admin_open = True
+    try:
+        AdminDialog(window).exec()
+    finally:
+        window._local_admin_open = False
 
 
 class AdminDialog(QDialog):
     def __init__(self, window: "MainWindow") -> None:
         super().__init__(window)
         self._window = window
+        self._settings_service = getattr(window, "admin_settings", None) or AdminSettingsService(
+            window.config, window.sounds.update_settings, getattr(window, "events", None),
+            segmentation_applier=window.close_segmenter)
         self.setObjectName("adminDialog")
         self.setWindowTitle("Administration")
         screen = window.screen() or getattr(window, "_main_screen", None) or QApplication.primaryScreen()
@@ -251,8 +261,11 @@ class AdminDialog(QDialog):
         activation_button = BigButton("Gérer les activations", "secondary")
         activation_button.clicked.connect(self._manage_activations)
         account_layout.addWidget(activation_button)
+        profiles_button = BigButton("Profils de préparation", "secondary")
+        profiles_button.clicked.connect(self._manage_profiles)
+        account_layout.addWidget(profiles_button)
 
-        guest_email_button = BigButton("Corriger les mails des invités", "secondary")
+        guest_email_button = BigButton("Invités et groupes", "secondary")
         guest_email_button.setMinimumSize(px(260), px(BUTTON_HEIGHT))
         guest_email_button.clicked.connect(self._edit_guest_emails)
         account_layout.addWidget(guest_email_button)
@@ -262,7 +275,7 @@ class AdminDialog(QDialog):
         event_layout = QVBoxLayout(event_page)
         event_layout.setContentsMargins(px(8), px(12), px(8), px(8))
         event_layout.setSpacing(px(14))
-        event_group = QGroupBox("Soirée et planches-contact")
+        event_group = QGroupBox("Événement et planches-contact")
         event_group_layout = QVBoxLayout(event_group)
         event_group_layout.setContentsMargins(px(14), px(18), px(14), px(12))
         event_group_layout.setSpacing(px(10))
@@ -271,7 +284,7 @@ class AdminDialog(QDialog):
         self._event_combo = _AdminComboBox()
         _configure_admin_combo(self._event_combo)
         event_row.addWidget(self._event_combo, 1)
-        start_event = BigButton("Démarrer une nouvelle soirée", "secondary")
+        start_event = BigButton("Démarrer un nouvel événement", "secondary")
         start_event.setMinimumSize(px(250), px(BUTTON_HEIGHT))
         start_event.clicked.connect(self._start_event)
         event_row.addWidget(start_event)
@@ -280,17 +293,25 @@ class AdminDialog(QDialog):
         create_sheets.clicked.connect(self._generate_contact_sheets)
         event_group_layout.addLayout(event_row)
         event_actions = QHBoxLayout()
-        self._end_event_button = BigButton("Terminer la soir\u00e9e", "danger")
+        self._end_event_button = BigButton("Terminer l’événement", "danger")
         self._end_event_button.setMinimumSize(px(250), px(BUTTON_HEIGHT))
         self._end_event_button.clicked.connect(self._end_event)
         event_actions.addStretch(1)
         event_actions.addWidget(self._end_event_button)
         event_actions.addWidget(create_sheets)
+        manage_guests = BigButton("Invités, groupes et liste", "secondary")
+        manage_guests.clicked.connect(self._edit_guest_emails)
+        event_actions.addWidget(manage_guests)
         event_actions.addStretch(1)
         event_group_layout.addLayout(event_actions)
         self._event_status = QLabel()
         self._event_status.setWordWrap(True)
         event_group_layout.addWidget(self._event_status)
+        self._event_preparation = QLabel()
+        self._event_preparation.setTextFormat(Qt.TextFormat.PlainText)
+        self._event_preparation.setWordWrap(True)
+        event_group_layout.addWidget(self._event_preparation)
+        self._event_combo.currentIndexChanged.connect(self._show_event_preparation)
         guestbook_group = QGroupBox("Livre d'or vidéo")
         guestbook_layout = QHBoxLayout(guestbook_group)
         guestbook_layout.setContentsMargins(px(14), px(18), px(14), px(12))
@@ -300,7 +321,7 @@ class AdminDialog(QDialog):
         open_guestbook = BigButton("Ouvrir les vidéos du livre d'or", "secondary")
         open_guestbook.clicked.connect(self._open_guestbook)
         guestbook_row.addWidget(open_guestbook)
-        delete_guestbook = BigButton("Supprimer les vidéos de la soirée", "danger")
+        delete_guestbook = BigButton("Supprimer les vidéos de l’événement", "danger")
         delete_guestbook.clicked.connect(self._delete_guestbook)
         guestbook_row.addWidget(delete_guestbook)
         guestbook_layout.addLayout(guestbook_row)
@@ -336,7 +357,74 @@ class AdminDialog(QDialog):
         tools_layout.addStretch(1)
 
         tabs.addTab(settings_page, "Réglages")
-        tabs.addTab(event_page, "Soirées")
+        camera_page = QWidget()
+        camera_layout = QVBoxLayout(camera_page)
+        camera_layout.addWidget(QLabel("Source caméra (à appliquer en redémarrant le photobooth)"))
+        self._camera_source = _AdminComboBox()
+        _configure_admin_combo(self._camera_source)
+        self._camera_source.addItem("Webcam USB", "webcam")
+        self._camera_source.addItem("Téléphone Android", "smartphone")
+        self._camera_source.setCurrentIndex(self._camera_source.findData(window.config.camera_source))
+        camera_layout.addWidget(self._camera_source)
+        camera_layout.addWidget(QLabel("Adresse copiée depuis l'application du téléphone"))
+        self._smartphone_url = QLineEdit(window.config.smartphone_preview_url)
+        self._smartphone_url.setMinimumHeight(touch_px(56))
+        self._smartphone_url.setPlaceholderText("http://ADRESSE:8765/?token=...")
+        self._smartphone_url.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        camera_layout.addWidget(self._smartphone_url)
+        camera_note = QLabel("Le PC et le téléphone doivent être sur le même réseau. "
+                            "Recopiez l'adresse si l'IP change ou si l'accès est renouvelé sur le téléphone. "
+                            "L'application Android à jour conserve son jeton après redémarrage.")
+        camera_note.setWordWrap(True)
+        camera_layout.addWidget(camera_note)
+        self._camera_check = BigButton("Vérifier la connexion du téléphone", "secondary")
+        self._camera_check.clicked.connect(self._check_camera_connection)
+        camera_layout.addWidget(self._camera_check)
+        self._camera_check_status = QLabel()
+        self._camera_check_status.setWordWrap(True)
+        camera_layout.addWidget(self._camera_check_status)
+        self._camera_check_timer = QTimer(self)
+        self._camera_check_timer.setInterval(100)
+        self._camera_check_timer.timeout.connect(self._poll_camera_connection)
+        self._camera_check_results = queue.Queue()
+        self._camera_controls = QGroupBox("Réglages du téléphone connecté")
+        control_layout = QGridLayout(self._camera_controls)
+        self._camera_zoom = QDoubleSpinBox()
+        self._camera_zoom.setDecimals(2)
+        self._camera_zoom.setSingleStep(0.1)
+        self._camera_zoom.setSuffix(" ×")
+        self._camera_zoom.setMinimumHeight(touch_px(56))
+        control_layout.addWidget(QLabel("Zoom"), 0, 0)
+        control_layout.addWidget(self._camera_zoom, 0, 1)
+        self._camera_exposure = _AdminComboBox()
+        _configure_admin_combo(self._camera_exposure)
+        control_layout.addWidget(QLabel("Correction d'exposition"), 1, 0)
+        control_layout.addWidget(self._camera_exposure, 1, 1)
+        apply_camera = BigButton("Appliquer zoom et exposition", "secondary")
+        apply_camera.clicked.connect(lambda: self._run_camera_action("apply"))
+        control_layout.addWidget(apply_camera, 2, 0, 1, 2)
+        self._camera_focus = BigButton("Mise au point au centre", "secondary")
+        self._camera_focus.clicked.connect(lambda: self._run_camera_action("focus"))
+        control_layout.addWidget(self._camera_focus, 3, 0, 1, 2)
+        self._camera_controls.setEnabled(False)
+        self._smartphone_url.textEdited.connect(lambda _text: self._camera_controls.setEnabled(False))
+        camera_layout.addWidget(self._camera_controls)
+        camera_save = BigButton("Enregistrer la caméra", "secondary")
+        camera_save.clicked.connect(self._save_camera_settings)
+        camera_layout.addWidget(camera_save)
+        mobile_admin = BigButton("Administration sur le téléphone", "secondary")
+        mobile_admin.clicked.connect(self._open_mobile_admin)
+        camera_layout.addWidget(mobile_admin)
+        recover_media = BigButton("Récupérer les médias du téléphone", "secondary")
+        recover_media.clicked.connect(self._recover_smartphone_media)
+        camera_layout.addWidget(recover_media)
+        camera_layout.addStretch(1)
+        camera_scroll = QScrollArea()
+        camera_scroll.setWidgetResizable(True)
+        camera_scroll.setWidget(camera_page)
+        QScroller.grabGesture(camera_scroll.viewport(), QScroller.ScrollerGestureType.TouchGesture)
+        tabs.addTab(camera_scroll, "Caméra")
+        tabs.addTab(event_page, "Événements")
         tabs.addTab(tools_page, "Outils")
 
         footer = QHBoxLayout()
@@ -358,6 +446,37 @@ class AdminDialog(QDialog):
         self._refresh_events()
         _show_fullscreen_on_screen(self, screen)
 
+    def _manage_profiles(self) -> None:
+        from .routine_profiles_dialog import RoutineProfilesDialog
+        self._sound_save_timer.stop()
+        self._persist_sound_settings()
+        RoutineProfilesDialog(self._settings_service, self).exec()
+        self._sync_routine_controls()
+
+    def _sync_routine_controls(self) -> None:
+        cfg = self._window.config
+        for control, value in ((self._sound_active, cfg.son_active), (self._sound_volume, cfg.son_volume)):
+            control.blockSignals(True)
+            if control is self._sound_active:
+                control.setChecked(value)
+            else:
+                control.setValue(value)
+            control.blockSignals(False)
+        self._sound_volume_label.setText(f"{cfg.son_volume} %")
+        self._countdown.blockSignals(True)
+        self._countdown.setCurrentIndex(self._countdown.findData(cfg.duree_decompte))
+        self._countdown.blockSignals(False)
+        self._refresh_info()
+
+    def _open_mobile_admin(self) -> None:
+        from .mobile_admin_dialog import MobileAdminDialog
+        MobileAdminDialog(self._window.owner_admin, self).exec()
+
+    def _recover_smartphone_media(self) -> None:
+        from .smartphone_recovery_dialog import SmartphoneRecoveryDialog
+        cfg = self._window.config
+        SmartphoneRecoveryDialog(cfg.smartphone_preview_url, cfg.base_dir / "recuperations-smartphone", self).exec()
+
     def _refresh_events(self) -> None:
         events = self._window.events.list_events()
         active = self._window.events.active_event()
@@ -375,16 +494,17 @@ class AdminDialog(QDialog):
             if index >= 0:
                 self._event_combo.setCurrentIndex(index)
         self._event_combo.blockSignals(False)
+        self._show_event_preparation()
         self._end_event_button.setEnabled(active is not None)
         if active:
             folder_date = datetime.fromtimestamp(active.started_at).strftime("%Y-%m-%d")
             self._event_status.setText(
-                f"Soir\u00e9e active : {active.name}. Les prochaines photos iront dans soiree_{folder_date}."
+                f"Événement actif : {active.name}. Les prochaines photos iront dans soiree_{folder_date}."
             )
         else:
             self._event_status.setText(
-                "Aucune soir\u00e9e active. Les prochaines photos iront dans hors-soiree_YYYY-MM-DD. "
-                "D\u00e9marre une soir\u00e9e pour les associer aux planches-contact."
+                "Aucun événement actif. Les prochaines photos iront dans hors-soiree_YYYY-MM-DD. "
+                "D\u00e9marre un événement pour les associer aux planches-contact."
             )
 
     def _end_event(self) -> None:
@@ -393,50 +513,54 @@ class AdminDialog(QDialog):
             self._refresh_events()
             return
         answer = QMessageBox.question(
-            self, "Terminer la soir\u00e9e",
-            f"Terminer la soir\u00e9e \u00ab {active.name} \u00bb ? Les prochaines photos iront hors soir\u00e9e.",
+            self, "Terminer l’événement",
+            f"Terminer l’événement \u00ab {active.name} \u00bb ? Les prochaines photos iront hors événement.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
         try:
-            self._window.events.end_event()
+            self._settings_service.end_event()
         except Exception as exc:
             log.exception("Fin de soiree impossible")
-            QMessageBox.warning(self, "Soir\u00e9e", f"Impossible de terminer la soir\u00e9e :\n{exc}")
+            QMessageBox.warning(self, "Événement", f"Impossible de terminer l’événement :\n{exc}")
             return
         self._refresh_events()
 
-    def _start_event(self) -> None:
-        active = self._window.events.active_event()
-        if active is not None:
-            answer = QMessageBox.question(
-                self, "Démarrer une nouvelle soirée",
-                f"La soirée « {active.name} » sera clôturée. Ses photos resteront disponibles. Continuer ?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-        try:
-            event = self._window.events.start_event()
-        except Exception as exc:
-            log.exception("Démarrage de soirée impossible")
-            QMessageBox.warning(self, "Soirée", f"Impossible de démarrer une soirée :\n{exc}")
+    def _show_event_preparation(self) -> None:
+        selected = next((event for event in self._window.events.list_events()
+                         if event.id == self._event_combo.currentData()), None)
+        preparation = selected.preparation if selected else {}
+        if not preparation:
+            self._event_preparation.setText("Sélection : thème et profil non consignés pour cet ancien événement." if selected else "")
             return
-        log.info("Soirée démarrée depuis l'administration : %s", event.id)
+        profile = preparation.get("profile")
+        self._event_preparation.setText("Choix au démarrage de l’événement sélectionné :\nThème : "
+            + preparation["theme"]["name"] + " · Profil : " + (profile["name"] if profile else "réglages courants conservés")
+            + "\nConsultation de l'historique : aucun réglage appliqué.")
+
+    def _start_event(self) -> None:
+        from .event_preparation_dialog import EventPreparationDialog
+        self._sound_save_timer.stop()
+        self._persist_sound_settings()
+        try:
+            EventPreparationDialog(self._settings_service, self).exec()
+        except Exception as exc:
+            log.exception("Préparation d’événement indisponible")
+            QMessageBox.warning(self, "Événement", str(exc))
+        self._sync_routine_controls()
         self._refresh_events()
 
     def _generate_contact_sheets(self) -> None:
         event_id = self._event_combo.currentData()
         if not event_id:
-            QMessageBox.information(self, "Planches-contact", "Aucune soirée n'est disponible.")
+            QMessageBox.information(self, "Planches-contact", "Aucun événement n'est disponible.")
             return
         event = next((item for item in self._window.events.list_events() if item.id == event_id), None)
         if event is None:
             self._refresh_events()
-            QMessageBox.warning(self, "Planches-contact", "Cette soirée n'est plus disponible.")
+            QMessageBox.warning(self, "Planches-contact", "Cet événement n'est plus disponible.")
             return
         try:
             paths, missing = create_contact_sheets(
@@ -449,7 +573,7 @@ class AdminDialog(QDialog):
         if not paths:
             QMessageBox.information(
                 self, "Planches-contact",
-                "Aucune planche créée. Vérifie que cette soirée contient des photos encore disponibles associées à une adresse mail."
+                "Aucune planche créée. Vérifie que cet événement contient des photos encore disponibles associées à une adresse mail."
                 + (f"\n{missing} photo(s) introuvable(s) ou illisible(s)." if missing else ""),
             )
             return
@@ -463,26 +587,26 @@ class AdminDialog(QDialog):
     def _open_guestbook(self) -> None:
         event_id = self._event_combo.currentData()
         if not event_id:
-            QMessageBox.information(self, "Livre d'or", "Sélectionne une soirée.")
+            QMessageBox.information(self, "Livre d'or", "Sélectionne un événement.")
             return
         recordings = list_recordings(self._window.config, event_id)
         if not recordings:
-            QMessageBox.information(self, "Livre d'or", "Aucune vidéo enregistrée pour cette soirée.")
+            QMessageBox.information(self, "Livre d'or", "Aucune vidéo enregistrée pour cet événement.")
             return
         open_folder(event_folder(self._window.config, event_id))
 
     def _delete_guestbook(self) -> None:
         event_id = self._event_combo.currentData()
         if not event_id:
-            QMessageBox.information(self, "Livre d'or", "Sélectionne une soirée.")
+            QMessageBox.information(self, "Livre d'or", "Sélectionne un événement.")
             return
         recordings = list_recordings(self._window.config, event_id)
         if not recordings:
-            QMessageBox.information(self, "Livre d'or", "Aucune vidéo enregistrée pour cette soirée.")
+            QMessageBox.information(self, "Livre d'or", "Aucune vidéo enregistrée pour cet événement.")
             return
         answer = QMessageBox.question(
             self, "Supprimer le livre d'or",
-            f"Supprimer définitivement les {len(recordings)} vidéo(s) de cette soirée ?",
+            f"Supprimer définitivement les {len(recordings)} vidéo(s) de cet événement ?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -495,7 +619,7 @@ class AdminDialog(QDialog):
             QMessageBox.warning(self, "Livre d'or", f"Suppression impossible :\n{exc}")
             return
         self._refresh_events()
-        QMessageBox.information(self, "Livre d'or", "Les vidéos de cette soirée ont été supprimées.")
+        QMessageBox.information(self, "Livre d'or", "Les vidéos de cet événement ont été supprimées.")
 
     def _refresh_info(self) -> None:
         cfg = self._window.config
@@ -508,13 +632,13 @@ class AdminDialog(QDialog):
         self._slideshow_info.setText(self._slideshow_text())
 
     def _on_sound_active_changed(self, active: bool) -> None:
-        self._window.sounds.update_settings(active, self._sound_volume.value())
+        self._settings_service.preview_sound(active, self._sound_volume.value())
         self._sound_save_timer.stop()
         self._persist_sound_settings()
 
     def _on_sound_volume_changed(self, volume: int) -> None:
         self._sound_volume_label.setText(f"{volume} %")
-        self._window.sounds.update_settings(self._sound_active.isChecked(), volume)
+        self._settings_service.preview_sound(self._sound_active.isChecked(), volume)
         self._sound_save_timer.start()
 
     def _on_countdown_changed(self, _index: int) -> None:
@@ -522,7 +646,7 @@ class AdminDialog(QDialog):
         if seconds is None:
             return
         try:
-            self._window.config.save_countdown_settings(seconds)
+            self._settings_service.set_countdown(seconds)
         except (OSError, ValueError) as exc:
             log.exception("Enregistrement du décompte impossible")
             QMessageBox.warning(self, "Décompte", f"Le réglage n'a pas été enregistré :\n{exc}")
@@ -535,7 +659,7 @@ class AdminDialog(QDialog):
         if count is None or count == self._window.config.nb_photos_veille:
             return
         try:
-            self._window.config.save_screensaver_photo_count(count)
+            self._settings_service.set_screensaver_photo_count(count)
         except (OSError, ValueError) as exc:
             log.exception("Enregistrement du nombre de photos de veille impossible")
             QMessageBox.warning(
@@ -550,7 +674,7 @@ class AdminDialog(QDialog):
         if not screen_name or screen_name == self._window.config.ecran_principal:
             return
         try:
-            self._window.config.save_main_screen(screen_name)
+            self._settings_service.set_main_screen(screen_name)
         except (OSError, ValueError) as exc:
             log.exception("Enregistrement de l'écran principal impossible")
             QMessageBox.warning(self, "Écran de la borne", f"Le réglage n'a pas été enregistré :\n{exc}")
@@ -590,7 +714,7 @@ class AdminDialog(QDialog):
 
     def _persist_sound_settings(self) -> None:
         try:
-            self._window.config.save_sound_settings(
+            self._settings_service.set_sound(
                 self._sound_active.isChecked(), self._sound_volume.value())
         except OSError as exc:
             log.exception("Enregistrement des réglages sonores impossible")
@@ -609,6 +733,62 @@ class AdminDialog(QDialog):
         self._sound_active.setChecked(self._window.config.son_active)
         self._sound_active.blockSignals(False)
         self._refresh_info()
+
+    def _save_camera_settings(self) -> None:
+        try:
+            self._settings_service.set_camera(
+                self._camera_source.currentData(), self._smartphone_url.text())
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Caméra", str(exc))
+            return
+        QMessageBox.information(self, "Caméra", "Réglages enregistrés. Redémarre le photobooth pour les appliquer.")
+
+    def _check_camera_connection(self) -> None:
+        self._run_camera_action("info")
+
+    def _run_camera_action(self, operation: str) -> None:
+        url = self._smartphone_url.text()
+        zoom = self._camera_zoom.value()
+        exposure = self._camera_exposure.currentData()
+        results = self._camera_check_results
+        self._camera_check.setEnabled(False)
+        self._camera_controls.setEnabled(False)
+        self._smartphone_url.setEnabled(False)
+        self._camera_check_status.setText("Connexion au téléphone…" if operation == "info" else "Réglage de la caméra…")
+
+        def check() -> None:
+            try:
+                message, settings = camera_admin_action(url, operation, zoom, exposure)
+            except (ValueError, OSError, RuntimeError) as exc:
+                settings = None
+                message = str(exc)
+            except Exception:
+                settings = None
+                message = "La vérification de la connexion a échoué."
+            results.put((message, settings))
+
+        threading.Thread(target=check, name="smartphone-connection-check", daemon=True).start()
+        self._camera_check_timer.start()
+
+    def _poll_camera_connection(self) -> None:
+        try:
+            message, settings = self._camera_check_results.get_nowait()
+        except queue.Empty:
+            return
+        self._camera_check_timer.stop()
+        self._camera_check.setEnabled(True)
+        self._smartphone_url.setEnabled(True)
+        self._camera_check_status.setText(message)
+        if settings is not None:
+            self._camera_zoom.setRange(settings["zoomMin"], settings["zoomMax"])
+            self._camera_zoom.setValue(settings["zoom"])
+            self._camera_exposure.clear()
+            for index in range(settings["exposureMin"], settings["exposureMax"] + 1):
+                self._camera_exposure.addItem(f"{index * settings['exposureStep']:+.2f} EV", index)
+            self._camera_exposure.setCurrentIndex(self._camera_exposure.findData(settings["exposure"]))
+            self._camera_exposure.setEnabled(settings["exposureSupported"])
+            self._camera_focus.setEnabled(settings["focusSupported"])
+            self._camera_controls.setEnabled(True)
 
     def _reload(self) -> None:
         self._sound_save_timer.stop()
@@ -686,16 +866,11 @@ class AdminDialog(QDialog):
         open_folder(result.folder)
 
     def _edit_guest_emails(self) -> None:
-        path = self._window.config.fichier_invites
+        from .guest_directory_dialog import GuestDirectoryDialog
         try:
-            guests = load_guests(path)
-        except GuestListError as exc:
-            QMessageBox.warning(self, "Liste d'invités illisible", str(exc))
-            return
-        if not guests:
-            QMessageBox.information(self, "Liste vide", "Aucun invité à modifier.")
-            return
-        GuestEmailDialog(path, guests, self).exec()
+            GuestDirectoryDialog(self._settings_service, self).exec()
+        except Exception as exc:
+            QMessageBox.warning(self, "Invités et groupes", str(exc))
 
     def _calibrate_green_screen(self) -> None:
         if self._window.config.mode_detourage != "fond_vert":
@@ -723,8 +898,7 @@ class AdminDialog(QDialog):
             )
             return
         try:
-            self._window.config.save_detourage_mode(mode)
-            self._window.close_segmenter()
+            self._settings_service.set_segmentation(mode)
         except (OSError, ValueError) as exc:
             log.exception("Enregistrement du mode de détourage impossible")
             self._detourage_mode.blockSignals(True)

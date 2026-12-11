@@ -17,6 +17,7 @@ log = logging.getLogger(__name__)
 
 JPEG_QUALITY = 98
 POSES_DIR = "poses"   # poses individuelles, dans le dossier du jour
+ORIGINALS_DIR = "originaux"  # JPEG natifs smartphone, sans réencodage
 
 
 def slugify(text: str, max_len: int = 40) -> str:
@@ -74,6 +75,41 @@ def replace_photo(path: Path, frame) -> None:
     """Remplace atomiquement une photo après validation d'un rendu."""
     _write_jpeg(frame, path)
     log.info("Photo mise à jour : %s", path)
+
+
+def save_original_jpegs(output_path: Path, jpegs: list[bytes]) -> list[Path]:
+    """Conserve les JPEG smartphone tels que reçus, à côté du résultat traité."""
+    if not jpegs:
+        return []
+    destinations = [output_path.parent / ORIGINALS_DIR / (
+        f"{output_path.stem}.jpg" if len(jpegs) == 1
+        else f"{output_path.stem}_pose{index}.jpg")
+        for index in range(1, len(jpegs) + 1)]
+    created: list[Path] = []
+    temporary_files: list[Path] = []
+    try:
+        for dest, jpeg in zip(destinations, jpegs):
+            if not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
+                raise ValueError("Le JPEG original reçu du smartphone est incomplet")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                raise FileExistsError(f"Un original existe déjà : {dest.name}")
+            tmp = dest.with_suffix(".jpg.tmp")
+            temporary_files.append(tmp)
+            with tmp.open("wb") as output:
+                output.write(jpeg)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(tmp, dest)
+            created.append(dest)
+    except Exception:
+        for path in temporary_files:
+            path.unlink(missing_ok=True)
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise
+    log.info("JPEG smartphone original conservé : %s (%d fichier(s))", destinations[0], len(destinations))
+    return destinations
 
 
 def save_photo(config: Config, frame, guest_name: str = "", now: datetime | None = None,

@@ -12,6 +12,55 @@ def write_ini(base: Path, content: str, encoding: str = "utf-8") -> None:
 
 
 class ConfigTests(unittest.TestCase):
+    def test_capture_options_are_saved_together_and_reloaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            write_ini(base, "# Choix\n[general]\nnb_poses = 4\n[photomaton]\ndecompte_entre_poses = 2\n")
+            cfg = Config.load(base_dir=base)
+            cfg.save_capture_options(3, 5, False, False)
+            loaded = Config.load(base_dir=base)
+            self.assertEqual((loaded.nb_poses, loaded.pm_decompte_entre_poses), (3, 5))
+            self.assertFalse(loaded.miroir)
+            self.assertFalse(loaded.apercu_incruste)
+            self.assertIn("# Choix", cfg.config_path.read_text(encoding="utf-8"))
+            before = cfg.config_path.read_bytes()
+            with self.assertRaises(ValueError):
+                cfg.save_capture_options(True, 5, False, False)
+            self.assertEqual(cfg.config_path.read_bytes(), before)
+
+    def test_camera_enregistree_pour_le_prochain_lancement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            write_ini(base, "# Réglages personnels\n[general]\ncamera_index = 2\n"
+                            "[mail]\nsmtp_hote = mail.example\n")
+            cfg = Config.load(base_dir=base)
+            previous = cfg.config_path.read_bytes()
+            url = "http://192.168.1.130:8765/?token=example"
+
+            cfg.save_camera_settings("smartphone", url)
+
+            self.assertEqual(cfg.camera_source, "webcam")
+            reloaded = Config.load(base_dir=base)
+            self.assertEqual(reloaded.camera_source, "smartphone")
+            self.assertEqual(reloaded.smartphone_preview_url, url)
+            self.assertEqual(reloaded.camera_index, 2)
+            self.assertEqual(reloaded.smtp_hote, "mail.example")
+            self.assertIn("# Réglages personnels", cfg.config_path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg.config_path.with_suffix(".ini.bak").read_bytes(), previous)
+
+            reloaded.save_camera_settings("webcam", url)
+            self.assertEqual(Config.load(base_dir=base).camera_source, "webcam")
+
+    def test_camera_invalide_ne_modifie_pas_le_fichier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config.load(base_dir=Path(tmp))
+            previous = cfg.config_path.read_bytes()
+            for source, url in (("unknown", ""), ("smartphone", "http://localhost:8765/"),
+                                ("webcam", "adresse\ninjectée = true")):
+                with self.assertRaises(ValueError):
+                    cfg.save_camera_settings(source, url)
+                self.assertEqual(cfg.config_path.read_bytes(), previous)
+
     def test_efface_tous_les_masques_virtuels_de_la_session(self):
         session = Session()
         session.virtual_mask_path = Path("ancien.png")
@@ -327,7 +376,7 @@ class ConfigTests(unittest.TestCase):
                 cfg = Config.load(base_dir=base)
             self.assertEqual(cfg.mode_detourage, "ia")
             self.assertEqual(cfg.nb_poses, 4)
-            self.assertEqual(cfg.duree_decompte, 3)
+            self.assertEqual(cfg.duree_decompte, 5)
             self.assertTrue(cfg.plein_ecran)
 
     def test_fichier_partiel_complete_par_defaut(self):

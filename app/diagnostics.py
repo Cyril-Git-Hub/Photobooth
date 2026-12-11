@@ -152,7 +152,7 @@ def _check_disk(config: Config, probes: Probes) -> Check:
     if free_gb < MIN_FREE_GB:
         return Check("Espace disque", FAIL, f"{free_gb:.1f} Go libres : les photos ne pourront plus être enregistrées")
     if free_gb < COMFORT_FREE_GB:
-        return Check("Espace disque", WARN, f"{free_gb:.1f} Go libres : prévois plus de place pour la soirée")
+        return Check("Espace disque", WARN, f"{free_gb:.1f} Go libres : prévois plus de place pour l’événement")
     return Check("Espace disque", OK, f"{free_gb:.1f} Go libres")
 
 

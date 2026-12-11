@@ -70,7 +70,10 @@ class BackupService:
 
     def add(self, paths: Iterable[Path]) -> None:
         """Photos validées à sauvegarder (la bande et ses poses, ou la photo unique)."""
-        if not self.enabled:
+        # Si la sauvegarde est activée mais qu'aucune destination n'est encore
+        # configurée, garder les prises en attente pour la future destination.
+        # Une désactivation explicite continue à empêcher tout nouvel ajout.
+        if not self._config.sauvegarde_active:
             return
         for path in paths:
             path = Path(path)

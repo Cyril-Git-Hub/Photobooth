@@ -1,0 +1,16 @@
+<resources>
+    <color name="launcher_background">#2563EB</color>
+    <style name="Theme.PhotoboothCamera" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">#2563EB</item>
+        <item name="android:textColorPrimary">#162238</item>
+        <item name="android:textColorSecondary">#607089</item>
+        <item name="android:windowBackground">#F3F6FB</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#F3F6FB</item>
+        <item name="android:navigationBarColor">#F3F6FB</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+    <item name="camera_ui_styled" type="id" />
+</resources>
