@@ -1,4 +1,4 @@
-"""Écran d'attente animé, avec le message tactile et quelques photos de la soirée."""
+"""Écran d'attente animé, avec le message tactile et quelques photos de l’événement."""
 from __future__ import annotations
 
 import logging

@@ -34,6 +34,8 @@ DEFAULTS: dict[str, dict[str, str]] = {
         "nb_poses": "4",
         "duree_decompte": "5",
         "camera_index": "0",
+        "camera_source": "webcam",
+        "smartphone_preview_url": "",
         "resolution_largeur": "1920",
         "resolution_hauteur": "1080",
         "son_active": "true",
@@ -133,6 +135,10 @@ nb_poses = 4
 duree_decompte = 5
 # Index de la caméra (0 = première caméra)
 camera_index = 0
+# Source caméra : webcam ou smartphone
+camera_source = webcam
+# URL affichée par l'application Android (requise si camera_source = smartphone)
+smartphone_preview_url =
 resolution_largeur = 1920
 resolution_hauteur = 1080
 son_active = true
@@ -226,7 +232,7 @@ pause_derniere_image_ms = 1200
 actif = false
 
 [livre_or]
-# Proposer un message vidéo avec son après une photo, pour la soirée active
+# Proposer un message vidéo avec son après une photo, pour l’événement actif
 actif = false
 
 [defis]
@@ -279,6 +285,8 @@ class Config:
     nb_poses: int = 4
     duree_decompte: int = 5
     camera_index: int = 0
+    camera_source: str = "webcam"
+    smartphone_preview_url: str = ""
     resolution_largeur: int = 1920
     resolution_hauteur: int = 1080
     son_active: bool = True
@@ -382,7 +390,7 @@ class Config:
 
     @property
     def dossier_livre_or(self) -> Path:
-        """Messages vidéo conservés localement par soirée."""
+        """Messages vidéo conservés localement par événement."""
         return self.base_dir / "livre-or"
 
     @property
@@ -482,6 +490,10 @@ class Config:
         if ia_modele not in MODEL_NAMES:
             log.warning("[general] ia_modele invalide (%r) : valeur par défaut %s", ia_modele, DEFAULTS["general"]["ia_modele"])
             ia_modele = DEFAULTS["general"]["ia_modele"]
+        camera_source = get_str("general", "camera_source").strip().lower()
+        if camera_source not in {"webcam", "smartphone"}:
+            log.warning("[general] camera_source invalide (%r) : webcam utilisé", camera_source)
+            camera_source = "webcam"
         securite = get_str("mail", "securite").lower()
         if securite not in MAIL_SECURITIES:
             log.warning("[mail] securite invalide (%r) : valeur par défaut auto", securite)
@@ -503,6 +515,8 @@ class Config:
             nb_poses=get_int("general", "nb_poses", 1, 6),
             duree_decompte=get_int("general", "duree_decompte", 1, 10),
             camera_index=get_int("general", "camera_index", 0, 20),
+            camera_source=camera_source,
+            smartphone_preview_url=get_str("general", "smartphone_preview_url"),
             resolution_largeur=get_int("general", "resolution_largeur", 320, 7680),
             resolution_hauteur=get_int("general", "resolution_hauteur", 240, 4320),
             son_active=get_bool("general", "son_active"),
@@ -709,6 +723,91 @@ class Config:
         os.replace(temporary, self.config_path)
         self.reload()
 
+    def save_routine_profile(self, values: dict, *, theme: str | None = None) -> None:
+        """Validate all evening settings before one atomic configuration replacement."""
+        from .core.routine_profiles import FEATURE_SETTINGS, validate_values
+        values = validate_values(values)
+        if theme is not None and (not isinstance(theme, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", theme)):
+            raise ValueError("Identifiant de thème invalide.")
+        updates = {
+            "general": {"duree_decompte": str(values["countdownSeconds"]), "nb_poses": str(values["poses"]),
+                        "miroir": str(values["mirror"]).lower(), "apercu_incruste": str(values["liveBackground"]).lower(),
+                        "son_active": str(values["soundActive"]).lower(), "son_volume": str(values["soundVolume"])},
+            "photomaton": {"decompte_entre_poses": str(values["betweenPoses"])},
+        }
+        for key, (section, option, _) in FEATURE_SETTINGS.items():
+            updates.setdefault(section, {})[option] = str(values[key]).lower()
+        if theme is not None:
+            updates["general"]["theme"] = theme
+        original = self.config_path.read_bytes()
+        lines = original.decode("utf-8-sig").splitlines()
+        for section, options in updates.items():
+            start = next((i for i, line in enumerate(lines)
+                          if re.match(rf"^\s*\[{re.escape(section)}\]\s*(?:[;#].*)?$", line, re.IGNORECASE)), None)
+            if start is None:
+                lines.extend(["", f"[{section}]"])
+                start = len(lines) - 1
+            end = next((i for i in range(start + 1, len(lines)) if re.match(r"^\s*\[[^\]]+\]", lines[i])), len(lines))
+            found = set()
+            for i in range(start + 1, end):
+                match = re.match(r"^(\s*)([^=:#\s]+)(\s*=).*$", lines[i])
+                if match and match[2].lower() in options:
+                    key = match[2].lower()
+                    lines[i] = f"{match[1]}{key}{match[3]} {options[key]}"
+                    found.add(key)
+            for key, value in options.items():
+                if key not in found:
+                    lines.insert(end, f"{key} = {value}")
+                    end += 1
+        temporary = self.config_path.with_suffix(self.config_path.suffix + ".tmp")
+        content = "\n".join(lines) + "\n"
+        try:
+            self._new_parser().read_string(content)
+        except configparser.Error as exc:
+            raise ValueError("La configuration PC est illisible. Le profil n'a pas été appliqué.") from exc
+        try:
+            self.config_path.with_suffix(".ini.bak").write_bytes(original)
+            temporary.write_text(content, encoding="utf-8")
+            # Parse before commit so even a configuration loading failure leaves the old file intact.
+            fresh = Config.load(temporary, self.base_dir)
+            fresh.config_path = self.config_path
+            fresh.active_theme = self.active_theme
+            os.replace(temporary, self.config_path)
+            self.__dict__.update(fresh.__dict__)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def save_capture_options(self, poses: int, between_poses: int, mirror: bool, live_background: bool) -> None:
+        """Enregistre ensemble les options usuelles de prise de vue."""
+        if (type(poses) is not int or not 1 <= poses <= 6
+                or type(between_poses) is not int or not 1 <= between_poses <= 10
+                or type(mirror) is not bool or type(live_background) is not bool):
+            raise ValueError("Options de prise de vue invalides.")
+        updates = {"general": {"nb_poses": str(poses), "miroir": str(mirror).lower(),
+                               "apercu_incruste": str(live_background).lower()},
+                   "photomaton": {"decompte_entre_poses": str(between_poses)}}
+        lines = self.config_path.read_text(encoding="utf-8-sig").splitlines()
+        for section, values in updates.items():
+            start = next((i for i, line in enumerate(lines)
+                          if re.match(rf"^\s*\[{re.escape(section)}\]\s*(?:[;#].*)?$", line, re.IGNORECASE)), None)
+            if start is None:
+                lines.extend(["", f"[{section}]"])
+                start = len(lines) - 1
+            end = next((i for i in range(start + 1, len(lines)) if re.match(r"^\s*\[[^\]]+\]", lines[i])), len(lines))
+            for key, value in values.items():
+                index = next((i for i in range(start + 1, end)
+                              if re.match(rf"^\s*{re.escape(key)}\s*=", lines[i], re.IGNORECASE)), None)
+                if index is None:
+                    lines.insert(end, f"{key} = {value}")
+                    end += 1
+                else:
+                    lines[index] = f"{key} = {value}"
+        temporary = self.config_path.with_suffix(self.config_path.suffix + ".tmp")
+        self.config_path.with_suffix(".ini.bak").write_bytes(self.config_path.read_bytes())
+        temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(temporary, self.config_path)
+        self.reload()
+
     def save_screensaver_photo_count(self, count: int) -> None:
         """Enregistre le nombre de photos animées de l'écran de veille."""
         count = int(count)
@@ -808,6 +907,39 @@ class Config:
         temporary.write_text(content, encoding="utf-8")
         os.replace(temporary, self.config_path)
         self.reload()
+
+    def save_camera_settings(self, source: str, smartphone_url: str) -> None:
+        """Persist camera selection for the next application launch."""
+        if source not in {"webcam", "smartphone"}:
+            raise ValueError("Source caméra inconnue.")
+        smartphone_url = smartphone_url.strip()
+        if "\n" in smartphone_url or "\r" in smartphone_url:
+            raise ValueError("L'adresse du téléphone doit tenir sur une seule ligne.")
+        if source == "smartphone":
+            from .core.smartphone_camera import SmartphoneCameraClient
+            SmartphoneCameraClient(smartphone_url)
+        values = {"camera_source": source, "smartphone_preview_url": smartphone_url}
+        lines = self.config_path.read_text(encoding="utf-8-sig").splitlines()
+        start = next((i for i, line in enumerate(lines)
+                      if re.match(r"^\s*\[general\]\s*(?:[;#].*)?$", line, re.IGNORECASE)), None)
+        if start is None:
+            lines.extend(["", "[general]"])
+            start = len(lines) - 1
+        end = next((i for i in range(start + 1, len(lines))
+                    if re.match(r"^\s*\[[^\]]+\]", lines[i])), len(lines))
+        for key, value in values.items():
+            found = False
+            for i in range(start + 1, end):
+                if re.match(rf"^\s*{key}\s*=", lines[i], re.IGNORECASE):
+                    lines[i] = f"{key} = {value}"
+                    found = True
+            if not found:
+                lines.insert(end, f"{key} = {value}")
+                end += 1
+        temporary = self.config_path.with_suffix(self.config_path.suffix + ".tmp")
+        self.config_path.with_suffix(".ini.bak").write_bytes(self.config_path.read_bytes())
+        temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(temporary, self.config_path)
 
     def save_chroma_settings(self, hue_min: int, hue_max: int, saturation_min: int, value_min: int) -> None:
         """Enregistre les seuils du fond vert en préservant les autres réglages du fichier."""

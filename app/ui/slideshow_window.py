@@ -13,7 +13,7 @@ from . import scale
 log = logging.getLogger(__name__)
 
 FADE_MS = 700
-IDLE_NOTE = "Les photos de la soirée apparaîtront ici !"
+IDLE_NOTE = "Les photos de l’événement apparaîtront ici !"
 
 
 class SlideshowWindow(QWidget):

@@ -36,14 +36,29 @@ def crop_to_portrait(frame: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(frame[:, left:left + crop_width])
 
 
+def crop_to_landscape(frame: np.ndarray) -> np.ndarray:
+    """Recadre au centre en 16:9 sans agrandir ni déformer l'image."""
+    height, width = frame.shape[:2]
+    crop_width = min(width, max(1, round(height * 16 / 9)))
+    crop_height = min(height, max(1, round(width * 9 / 16)))
+    left, top = (width - crop_width) // 2, (height - crop_height) // 2
+    return np.ascontiguousarray(frame[top:top + crop_height, left:left + crop_width])
+
+
 def blend(frame: np.ndarray, mask: np.ndarray, background: np.ndarray) -> np.ndarray:
     """frame * mask + background * (1 - mask). Les trois ont la même taille."""
     if frame.shape != background.shape or mask.shape != frame.shape[:2]:
         raise ValueError(f"Tailles incompatibles : image {frame.shape}, masque {mask.shape}, décor {background.shape}")
-    fg = frame.astype(np.float32)
-    bg = background.astype(np.float32)
-    out = bg + (fg - bg) * mask[:, :, None]
-    return np.clip(out, 0, 255).astype(np.uint8)
+    # Une photo du téléphone peut dépasser 12 MP : calculer en bandes évite de
+    # garder simultanément plusieurs tableaux float32 de la taille de l'image.
+    result = np.empty(frame.shape, dtype=np.uint8)
+    for top in range(0, frame.shape[0], 128):
+        bottom = min(top + 128, frame.shape[0])
+        fg = frame[top:bottom].astype(np.float32)
+        bg = background[top:bottom].astype(np.float32)
+        out = bg + (fg - bg) * mask[top:bottom, :, None]
+        result[top:bottom] = np.clip(out, 0, 255).astype(np.uint8)
+    return result
 
 
 class SceneRenderer:

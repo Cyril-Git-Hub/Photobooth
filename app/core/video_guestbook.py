@@ -1,4 +1,4 @@
-"""Enregistrement vidéo avec son, limité dans le temps et rangé par soirée."""
+"""Enregistrement vidéo avec son, limité dans le temps et rangé par événement."""
 from __future__ import annotations
 
 import logging
@@ -29,10 +29,27 @@ AUDIO_RATE = 48_000
 AUDIO_CHANNELS = 1
 
 
+def video_crop_rect(width: int, height: int, orientation: str) -> tuple[int, int, int, int]:
+    """Centered 9:16 or 16:9 crop, with even dimensions for video encoding."""
+    if orientation not in ("portrait", "landscape") or width < 2 or height < 2:
+        raise ValueError("Format ou dimensions vidéo invalides.")
+    ratio = 9 / 16 if orientation == "portrait" else 16 / 9
+    crop_width, crop_height = width, height
+    if width / height > ratio:
+        crop_width = min(width, int(height * ratio))
+    else:
+        crop_height = min(height, int(width / ratio))
+    crop_width -= crop_width % 2
+    crop_height -= crop_height % 2
+    if crop_width < 2 or crop_height < 2:
+        raise ValueError("Image trop petite pour le format vidéo.")
+    return (width - crop_width) // 2, (height - crop_height) // 2, crop_width, crop_height
+
+
 def event_folder(config: Config, event_id: str) -> Path:
-    """Dossier daté par soirée, avec migration transparente de l'ancien dossier UUID."""
+    """Dossier daté par événement, avec migration transparente de l'ancien dossier UUID."""
     if not event_id or any(char not in "0123456789abcdef" for char in event_id.casefold()):
-        raise ValueError("Identifiant de soirée invalide")
+        raise ValueError("Identifiant d’événement invalide")
     root = config.base_dir / "livre-or"
     legacy = root / event_id
     database = config.dossier_donnees / "soirees.sqlite3"
@@ -45,16 +62,16 @@ def event_folder(config: Config, event_id: str) -> Path:
             return legacy
         started = datetime.fromtimestamp(float(row[0]))
     except (OSError, sqlite3.Error, TypeError, ValueError):
-        log.exception("Impossible de déterminer la date de la soirée %s", event_id)
+        log.exception("Impossible de déterminer la date de l’événement %s", event_id)
         return legacy
 
     folder = root / f"soiree_{started:%Y-%m-%d}_{event_id[:8]}"
     if legacy.is_dir() and not folder.exists():
         try:
             legacy.rename(folder)
-            log.info("Dossier vidéo de soirée renommé : %s -> %s", legacy.name, folder.name)
+            log.info("Dossier vidéo d’événement renommé : %s -> %s", legacy.name, folder.name)
         except OSError:
-            log.exception("Migration du dossier vidéo de soirée impossible : %s", legacy)
+            log.exception("Migration du dossier vidéo d’événement impossible : %s", legacy)
             return legacy
     return folder
 
@@ -74,7 +91,9 @@ def guest_key(name: str) -> str:
 
 def recording_for_guest(config: Config, event_id: str, name: str) -> Path | None:
     key = guest_key(name)
-    for video in list_recordings(config, event_id):
+    # En cas d'échec de suppression de l'ancienne vidéo, la dernière validation
+    # reste celle qui est proposée à l'invité.
+    for video in reversed(list_recordings(config, event_id)):
         try:
             data = json.loads(video.with_suffix(".json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -87,8 +106,24 @@ def recording_for_guest(config: Config, event_id: str, name: str) -> Path | None
 def save_recording_owner(video: Path, name: str) -> None:
     sidecar = video.with_suffix(".json")
     temporary = sidecar.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps({"guest_key": guest_key(name)}, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(sidecar)
+    try:
+        temporary.write_text(json.dumps({"guest_key": guest_key(name)}, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(sidecar)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def commit_recording(pending: Path, destination: Path, name: str) -> None:
+    """Publie une vidéo validée en préservant la prise si l'écriture échoue."""
+    sidecar = destination.with_suffix(".json")
+    if destination.exists() or sidecar.exists():
+        raise FileExistsError("Le nom de la vidéo est déjà utilisé.")
+    save_recording_owner(destination, name)
+    try:
+        pending.replace(destination)
+    except OSError:
+        sidecar.unlink(missing_ok=True)
+        raise
 
 
 def delete_recording(video: Path) -> None:
@@ -97,7 +132,7 @@ def delete_recording(video: Path) -> None:
 
 
 def delete_recordings(config: Config, event_id: str) -> int:
-    """Supprime les vidéos et fichiers temporaires appartenant à la soirée choisie."""
+    """Supprime les vidéos et fichiers temporaires appartenant à l’événement choisi."""
     folder = event_folder(config, event_id)
     if not folder.is_dir():
         return 0

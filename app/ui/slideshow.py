@@ -1,4 +1,4 @@
-"""Diaporama de la soirée sur le second écran : choix de l'écran, rythme, arrivée des nouvelles photos."""
+"""Diaporama de l’événement sur le second écran : choix de l'écran, rythme, arrivée des nouvelles photos."""
 from __future__ import annotations
 
 import logging
@@ -120,7 +120,7 @@ class SlideshowController:
         self._timer.start(self.config.dp_duree * 1000)
 
     def add_photo(self, path: Path) -> None:
-        """Photo validée par l'invité : elle est gardée pour la soirée et s'affiche dès que possible."""
+        """Photo validée par l'invité : elle est gardée pour l’événement et s'affiche dès que possible."""
         path = Path(path)
         if not self.playlist.add(path):
             return
@@ -141,7 +141,7 @@ class SlideshowController:
         return self._log.load()
 
     def clear(self) -> None:
-        """Nouvelle soirée : le diaporama repart de zéro (les photos, elles, restent sur le disque)."""
+        """Nouvel événement : le diaporama repart de zéro (les photos, elles, restent sur le disque)."""
         self._log.clear()
         self.playlist.clear()
         if self._window is not None:

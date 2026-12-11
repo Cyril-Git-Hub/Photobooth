@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ...core.guests import Guest, GuestListError, load_guests, search_guests
+from ...core.guest_directory import event_guests
 from ...core.keyboards import SEARCH_ROWS
 from ...core.text_buffer import TextBuffer
 from ..widgets.big_button import BigButton
@@ -90,6 +91,14 @@ class GuestSelectScreen(BaseScreen):
 
     def _load_if_needed(self) -> None:
         """Relit le fichier configuré s'il a changé depuis le dernier passage (ou si la lecture avait échoué)."""
+        if getattr(self.nav, "events", None) is not None:
+            try:
+                active = self.nav.events.active_event()
+                self._guests = event_guests(self.config, self.nav.events, active.id if active else "")
+                self._error = ""
+            except (GuestListError, OSError, ValueError) as exc:
+                self._guests, self._error = [], str(exc)
+            return
         path = self.config.fichier_invites
         try:
             stamp = (str(path), path.stat().st_mtime)
@@ -121,7 +130,7 @@ class GuestSelectScreen(BaseScreen):
                 widget.deleteLater()
         matches = search_guests(self._guests, self._query.value)
         if self._error or not matches:
-            text = (self._error or (EMPTY_LIST.format(name=self.config.fichier_invites.name) if not self._guests
+            text = (self._error or ("Aucun invité dans cette liste. Utilise « Je ne suis pas dans la liste » ou demande à l'organisateur de la compléter." if not self._guests
                                     else f"Aucun invité ne correspond à « {self._query.value} »."))
             message = QLabel(text)
             message.setObjectName("note")

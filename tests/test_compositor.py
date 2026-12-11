@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from app.core.compositor import SceneRenderer, blend, cover_resize
+from app.core.compositor import SceneRenderer, blend, cover_resize, crop_to_landscape
 from app.core.segmentation import Segmenter
 
 
@@ -30,6 +30,22 @@ def solid(width, height, color):
 
 
 class CoverResizeTests(unittest.TestCase):
+    def test_blend_large_image_matches_full_resolution_formula(self):
+        rng = np.random.default_rng(42)
+        frame = rng.integers(0, 256, (301, 190, 3), dtype=np.uint8)
+        background = rng.integers(0, 256, frame.shape, dtype=np.uint8)
+        mask = rng.random(frame.shape[:2], dtype=np.float32)
+        fg, bg = frame.astype(np.float32), background.astype(np.float32)
+        expected = np.clip(bg + (fg - bg) * mask[:, :, None], 0, 255).astype(np.uint8)
+        np.testing.assert_array_equal(blend(frame, mask, background), expected)
+
+    def test_smartphone_landscape_crop_preserves_horizontal_field(self):
+        image = np.zeros((300, 400, 3), np.uint8)
+        image[37:262, :, 0] = 123
+        cropped = crop_to_landscape(image)
+        self.assertEqual(cropped.shape, (225, 400, 3))
+        self.assertTrue(np.all(cropped[:, :, 0] == 123))
+
     def test_taille_exacte_quel_que_soit_le_format(self):
         for source in [(200, 100), (100, 200), (64, 64), (1920, 1080)]:
             out = cover_resize(solid(*source, (5, 5, 5)), 96, 54)

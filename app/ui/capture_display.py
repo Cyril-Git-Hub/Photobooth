@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import QApplication, QWidget
 from ..core.playlist import Playlist
 from ..core.screens import pick_third_screen
 from .widgets.dance_pose import draw_dance_pose
+from .widgets.countdown_overlay import fit_countdown_font
 
 log = logging.getLogger(__name__)
 
@@ -82,6 +83,7 @@ class CaptureDisplayWindow(QWidget):
             font = painter.font()
             font.setBold(True)
             font.setPixelSize(max(48, int(self.height() * 0.42)))
+            font = fit_countdown_font(font, self._countdown, self.width())
             painter.setFont(font)
             painter.setPen(QColor(20, 18, 43, 180))
             painter.drawText(self.rect().translated(6, 6), Qt.AlignmentFlag.AlignCenter,

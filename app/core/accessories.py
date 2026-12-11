@@ -254,11 +254,11 @@ class AccessoryRenderer:
         if not pose_model_path.is_file():
             raise AccessoryError(
                 f"Modèle de pose absent : {pose_model_path}. "
-                "Lance « python tools\\telecharger_modele.py pose main » avant la soirée.")
+                "Lance « python tools\\telecharger_modele.py pose main » avant l’événement.")
         if not hand_model_path.is_file():
             raise AccessoryError(
                 f"Modèle de détection des mains absent : {hand_model_path}. "
-                "Lance « python tools\\telecharger_modele.py main » avant la soirée.")
+                "Lance « python tools\\telecharger_modele.py main » avant l’événement.")
         self._accessories = {
             "default": self._load_accessory(accessory_spec.image),
         }

@@ -1,4 +1,4 @@
-"""Export de secours des envois qui ne sont pas partis (pas d'internet de la soirée, par exemple).
+"""Export de secours des envois qui ne sont pas partis (pas d'internet de l’événement, par exemple).
 
 Crée un dossier avec les photos nommées « 001_lea-martin.jpg » et un tableau envois.csv (ouvrable dans Excel)
 qui dit à quelle adresse envoyer chacune : on peut alors tout envoyer à la main, depuis n'importe quelle boîte mail.

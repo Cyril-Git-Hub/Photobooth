@@ -1,4 +1,4 @@
-"""Journal des photos validées, pour que le diaporama retrouve la soirée après un redémarrage.
+"""Journal des photos validées, pour que le diaporama retrouve l’événement après un redémarrage.
 
 Une photo n'y entre qu'une fois validée par l'invité (« Valider ») : une photo refusée, ou prise puis abandonnée,
 n'apparaît jamais. Un fichier texte, une ligne par photo (data/diaporama.jsonl).

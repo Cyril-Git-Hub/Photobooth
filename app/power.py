@@ -1,4 +1,4 @@
-"""Empêche Windows de s'endormir ou d'éteindre l'écran pendant la soirée."""
+"""Empêche Windows de s'endormir ou d'éteindre l'écran pendant l’événement."""
 from __future__ import annotations
 
 import logging

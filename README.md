@@ -68,7 +68,7 @@ Les modifications sont prises en compte au démarrage ou avec **Recharger la con
 
 ## Défis personnalisés
 
-Le thème classique fournit un modèle vide dans `themes/classique/defis.json`. Un fichier peut combiner des catégories, des défis individuels et des profils réutilisables dans `profils_accessoires`. Les chemins d’images sont relatifs au fichier `defis.json`. Un défi photo unique peut référencer un profil et donner son PNG transparent ; il est ajouté après la prise à partir des repères du bras et des 21 repères du modèle MediaPipe Hand Landmarker. Télécharge les modèles nécessaires avec `python tools\telecharger_modele.py pose main` avant la soirée.
+Le thème classique fournit un modèle vide dans `themes/classique/defis.json`. Un fichier peut combiner des catégories, des défis individuels et des profils réutilisables dans `profils_accessoires`. Les chemins d’images sont relatifs au fichier `defis.json`. Un défi photo unique peut référencer un profil et donner son PNG transparent ; il est ajouté après la prise à partir des repères du bras et des 21 repères du modèle MediaPipe Hand Landmarker. Télécharge les modèles nécessaires avec `python tools\telecharger_modele.py pose main` avant l’événement.
 
 Une catégorie définit une fois les réglages communs, puis fournit une liste `images` ou un `dossier_images`. L’application crée un défi par image et génère son identifiant à partir du préfixe `id` (`imite-01`, `imite-02`, etc.). Avec `dossier_images`, les images prises en charge (`bmp`, `gif`, `jpeg`, `jpg`, `png`, `svg`, `tif`, `tiff`, `webp`) sont détectées automatiquement à la racine du dossier et triées par nom ; il suffit d’y copier les nouveaux fichiers. Les catégories utilisent le tirage aléatoire habituel des défis. Pour un défi aux réglages particuliers, ajoute un objet dans `defis`. Chaque défi a besoin d’un identifiant unique, d’un titre et d’une consigne. `actif` active ou masque le défi (`true` par défaut) ; dans une catégorie, cette option s’applique à tous les défis générés. `format` accepte `single`, `strip` ou `gif`. `decor` accepte `none`, `choose` ou `random`. Le champ facultatif `fond` impose un décor précis et remplace `decor`. Les images modèles sont fournies par `image` pour un défi individuel, ou par les sources d’une catégorie. `masque` et `style` sont facultatifs ; les styles disponibles sont `original`, `cartoon`, `sketch`, `watercolor`, `pop_art` et `manga`. Un profil d’accessoire définit une fois l’ancrage, l’orientation, l’échelle et les décalages ; chaque défi ne fournit ensuite que le nom du profil et l’image. `ancrage_corps` accepte `main` ou `poignet`, `orientation` accepte `axe_main`, `axe_avant_bras`, `verticale` ou `horizontale`, et `taille.repere` accepte `avant_bras` ou `main`. `rotation_deg` ajoute une rotation en degrés dans le sens horaire à l’orientation détectée ; `90` tourne ainsi l’objet d’un quart de tour. Les valeurs de `decalage` sont des fractions du repère de taille choisi : `0.5` décale donc l’objet de la moitié de la longueur mesurée. Dans un défi, `placement` peut remplacer ponctuellement des réglages du profil. Ainsi un sabre, une épée, un fleuret et un katana peuvent partager le même profil et n’avoir que leur image qui change. Le champ facultatif `type: "guest_wheel"` permet de tirer au sort un autre invité du fichier configuré dans `[invites]` ; il exige le format `single`. `type: "dance"` crée un défi Just Dance au format GIF : la séquence de poses apparaît sur l’écran du défi et chaque pose de référence est incrustée sur l’image correspondante du GIF, affichée deux secondes. Ce défi démarre directement en mode espacé et boucle, sans réglages GIF ni choix d’accessoires. Les champs `_commentaire` sont ignorés par l’application. Si aucun défi valide n’est défini pour le thème, les défis intégrés restent disponibles.
 
@@ -139,7 +139,7 @@ Tes valeurs et tes commentaires ne sont jamais modifiés ; l'ancienne version es
 Branche un écran ou une télé (HDMI) et choisis « Étendre ces affichages » (Windows + P) : le diaporama s'y ouvre tout seul en plein écran, même si
 tu branches l'écran après le lancement. Il montre en boucle les photos validées par les invités ; une nouvelle photo s'affiche presque tout de suite.
 Sans second écran, rien ne s'affiche et il n'y a aucune erreur. Réglages dans `config.ini` : `second_ecran_active` (section `[general]`),
-`duree` et `ordre` (chronologique ou aleatoire) dans `[diaporama]`. Le mode admin affiche l'état du diaporama et permet de le vider pour une nouvelle soirée
+`duree` et `ordre` (chronologique ou aleatoire) dans `[diaporama]`. Le mode admin affiche l'état du diaporama et permet de le vider pour un nouvel événement
 (les photos restent dans `photos/`). Pour le voir sans second écran : `python main.py --windowed --diaporama-fenetre`.
 
 ## Fiabilité hors-ligne et sauvegarde
@@ -199,7 +199,7 @@ En développement sous Windows, lance `lancer-dev.bat` depuis la racine du dép�
 
 ```
 python main.py --windowed     (développement, fenêtre normale)
-python main.py                (plein écran, mode soirée)
+python main.py                (plein écran, mod’événement)
 ```
 
 Au premier lancement, `config.ini`, `photos/`, `fonds/` (avec les 4 thèmes) et `logs/` sont créés.

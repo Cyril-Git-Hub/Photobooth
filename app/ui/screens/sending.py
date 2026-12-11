@@ -250,11 +250,12 @@ class SendingScreen(BaseScreen):
             self.nav.backup.add([session.photos[-1], *session.poses])
         except Exception:
             log.exception("Ajout à la sauvegarde impossible")
-        if session.event_id and session.email:
+        if session.event_id:
             try:
                 media_type = ("gif" if session.photos[-1].suffix.casefold() == ".gif" else
                               "strip" if session.photo_format == "strip" else
                               "framed" if session.frame_mode else "single")
+                self.nav.events.record_media(session.event_id, session.photos[-1], media_type)
                 self.nav.events.record_photo(
                     session.event_id, session.email, display_first_name,
                     display_last_name, session.photos[-1], media_type)

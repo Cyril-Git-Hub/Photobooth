@@ -47,7 +47,7 @@ class SavePhotoTests(unittest.TestCase):
 
     def test_chemin_et_contenu(self):
         path = storage.save_photo(self.config, make_frame(), "Léa Martin", now=self.now)
-        self.assertEqual(path.parent.name, "2026-10-17")
+        self.assertEqual(path.parent.name, "hors-soiree_2026-10-17")
         self.assertEqual(path.name, "153012_lea-martin.jpg")
         image = read_jpeg(path)
         self.assertEqual(image.shape, (72, 128, 3))
@@ -71,6 +71,33 @@ class SavePhotoTests(unittest.TestCase):
             storage.save_photo(self.config, np.zeros((0, 0, 3), dtype=np.uint8), now=self.now)
 
 
+class SaveOriginalTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.output = Path(directory.name) / "result.jpg"
+        self.jpeg = b'\xff\xd8original\xff\xd9'
+
+    def test_original_bytes_and_pose_order_are_preserved(self):
+        originals = [self.jpeg, b'\xff\xd8second\xff\xd9']
+        paths = storage.save_original_jpegs(self.output, originals)
+        self.assertEqual([path.read_bytes() for path in paths], originals)
+        self.assertEqual([path.name for path in paths], ["result_pose1.jpg", "result_pose2.jpg"])
+
+    def test_existing_original_is_never_overwritten(self):
+        original = storage.save_original_jpegs(self.output, [self.jpeg])[0]
+        with self.assertRaises(FileExistsError):
+            storage.save_original_jpegs(self.output, [b'\xff\xd8different\xff\xd9'])
+        self.assertEqual(original.read_bytes(), self.jpeg)
+
+    def test_disk_sync_failure_cleans_temporary_and_earlier_poses(self):
+        # Fail after the second original was written, before it can be published/acknowledged.
+        with mock.patch("app.core.storage.os.fsync", side_effect=[None, OSError("disk full")]):
+            with self.assertRaises(OSError):
+                storage.save_original_jpegs(self.output, [self.jpeg, self.jpeg])
+        self.assertFalse(any(path.is_file() for path in self.output.parent.rglob("*")))
+
+
 class SaveStripTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="dossier é à ")
@@ -83,7 +110,7 @@ class SaveStripTests(unittest.TestCase):
     def test_bande_et_poses(self):
         strip_path, pose_paths = storage.save_strip(self.config, self.strip, self.poses, "Léa Martin", now=self.now)
         self.assertEqual(strip_path.name, "153012_lea-martin.jpg")
-        self.assertEqual(strip_path.parent.name, "2026-10-17")
+        self.assertEqual(strip_path.parent.name, "hors-soiree_2026-10-17")
         self.assertEqual([p.name for p in pose_paths],
                          [f"153012_lea-martin_pose{i}.jpg" for i in (1, 2, 3)])
         self.assertTrue(all(p.parent == strip_path.parent / "poses" for p in pose_paths))

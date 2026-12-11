@@ -1,10 +1,12 @@
-"""Soirées persistantes et index privé des résultats photo par adresse mail."""
+"""Événements persistants et index privé des résultats photo par adresse mail."""
 from __future__ import annotations
 
 import logging
+import json
+import unicodedata
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -33,6 +35,13 @@ CREATE TABLE IF NOT EXISTS photos (
     UNIQUE(event_id, email, photo_path)
 );
 CREATE INDEX IF NOT EXISTS idx_event_photos ON photos(event_id, email, created_at);
+CREATE TABLE IF NOT EXISTS event_media (
+    event_id TEXT NOT NULL REFERENCES events(id),
+    photo_path TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY(event_id, photo_path)
+);
 """
 
 
@@ -42,6 +51,16 @@ class Event:
     name: str
     started_at: float
     active: bool
+    preparation: dict = field(default_factory=dict)
+
+
+def event_name(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Nom d’événement invalide.")
+    name = unicodedata.normalize("NFC", value).strip()
+    if not 1 <= len(name) <= 80 or any(unicodedata.category(c).startswith("C") for c in name):
+        raise ValueError("Choisis un nom d’événement de 1 à 80 caractères, sur une ligne.")
+    return name
 
 
 @dataclass(frozen=True)
@@ -71,6 +90,8 @@ class EventStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as connection, connection:
             connection.executescript(_SCHEMA)
+            if "preparation" not in {row[1] for row in connection.execute("PRAGMA table_info(events)")}:
+                connection.execute("ALTER TABLE events ADD COLUMN preparation TEXT NOT NULL DEFAULT '{}'")
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(str(self.path), timeout=10)
@@ -82,7 +103,8 @@ class EventStore:
     def _event(row: sqlite3.Row | None) -> Event | None:
         if row is None:
             return None
-        return Event(row["id"], row["name"], row["started_at"], bool(row["active"]))
+        preparation = json.loads(row["preparation"])
+        return Event(row["id"], row["name"], row["started_at"], bool(row["active"]), preparation)
 
     def active_event(self) -> Event | None:
         with closing(self._connect()) as connection:
@@ -94,17 +116,27 @@ class EventStore:
             rows = connection.execute("SELECT * FROM events ORDER BY started_at DESC").fetchall()
         return [self._event(row) for row in rows if row is not None]
 
-    def start_event(self, now: datetime | None = None) -> Event:
+    def start_event(self, now: datetime | None = None, *, name: str | None = None,
+                    preparation: dict | None = None, before_commit=None, guest_selection=None) -> Event:
         now = now or datetime.now()
         started_at = now.timestamp()
         event_id = uuid4().hex
-        name = f"Soirée du {now:%d/%m/%Y à %H:%M}"
+        name = event_name(name) if name is not None else f"Événement du {now:%d/%m/%Y à %H:%M}"
+        serialized = json.dumps(preparation or {}, ensure_ascii=False)
         with closing(self._connect()) as connection, connection:
             connection.execute("UPDATE events SET active = 0 WHERE active = 1")
-            connection.execute("INSERT INTO events (id, name, started_at, active) VALUES (?, ?, ?, 1)",
-                               (event_id, name, started_at))
-        event = Event(event_id, name, started_at, True)
-        log.info("Nouvelle soirée démarrée : %s (%s)", name, event_id)
+            connection.execute("INSERT INTO events (id, name, started_at, active, preparation) VALUES (?, ?, ?, 1, ?)",
+                               (event_id, name, started_at, serialized))
+            if guest_selection is not None:
+                from .guest_directory import GuestDirectory
+                if GuestDirectory.revision(connection) != guest_selection["revision"]:
+                    raise ValueError("Les invités ont changé. Actualise la préparation.")
+                # Schema was initialized while validating the preparation, before this transaction.
+                GuestDirectory.compose(connection, event_id, guest_selection["mode"], guest_selection["groupIds"])
+            if before_commit is not None:
+                before_commit()
+        event = Event(event_id, name, started_at, True, json.loads(serialized))
+        log.info("Nouvel événement démarré : %s (%s)", name, event_id)
         return event
 
     def end_event(self) -> Event | None:
@@ -114,7 +146,7 @@ class EventStore:
             if row is None:
                 return None
             connection.execute("UPDATE events SET active = 0 WHERE id = ?", (row["id"],))
-        event = Event(row["id"], row["name"], row["started_at"], False)
+        event = replace(self._event(row), active=False)
         log.info("Soiree terminee : %s (%s)", event.name, event.id)
         return event
 
@@ -131,6 +163,25 @@ class EventStore:
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (event_id, email, first_name.strip(), last_name.strip(), str(path.resolve()), media_type, timestamp),
             )
+
+    def record_media(self, event_id: str, path: Path, media_type: str) -> None:
+        """Index a validated result, including guests who did not supply email."""
+        if not event_id or not path.is_file():
+            return
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO event_media VALUES (?, ?, ?, ?)",
+                (event_id, str(path.resolve()), media_type, datetime.now().timestamp()))
+
+    def media_for_event(self, event_id: str) -> list[PhotoRecord]:
+        """Validated results, including the historical email-based index."""
+        with closing(self._connect()) as connection:
+            rows = connection.execute(
+                "SELECT photo_path, MIN(media_type) AS media_type, MAX(created_at) AS created_at FROM ("
+                "SELECT photo_path, media_type, created_at FROM photos WHERE event_id = ? UNION ALL "
+                "SELECT photo_path, media_type, created_at FROM event_media WHERE event_id = ?) "
+                "GROUP BY photo_path", (event_id, event_id)).fetchall()
+        return [PhotoRecord(Path(row["photo_path"]), row["media_type"], row["created_at"]) for row in rows]
 
     def guests(self, event_id: str) -> list[GuestPhotos]:
         with closing(self._connect()) as connection:
